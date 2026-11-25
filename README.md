@@ -4,6 +4,8 @@
 
 本项目基于 Yusakisakura 的 OpenWrt 移植，沿用其 Rust 守护、UCI、procd 与 LuCI 基础，并扩展了协议适配、学校模板、HAR 导入和 MIPS 设备支持。直接上游将 NekoMirra 的 Windows 项目列为原始来源。[直接上游](https://github.com/Yusakisakura/campus-auth-guardian-openwrt) · [来源与许可](docs/来源与许可.md)
 
+当前维护者为 [MoonYueQiu](https://github.com/MoonYueQiu)。
+
 ## 协议与实测范围
 
 | 协议 | 校园网验证 | 内置模板 |
