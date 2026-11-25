@@ -1,0 +1,22 @@
+{
+  "repository": "https://github.com/Chizukuo/luci-app-feiyoung",
+  "commit": "e4010bc21ed805e39771869b87616164201efb15",
+  "license": "MIT",
+  "reference_file": "root/usr/bin/feiyoung.sh",
+  "reference_sha256": "74a00122db9d6ca29bac3ed3edb1c519bfe540408252cd2af5b240fd8e2d81a7",
+  "reference_url": "https://github.com/Chizukuo/luci-app-feiyoung/blob/e4010bc21ed805e39771869b87616164201efb15/root/usr/bin/feiyoung.sh#L574",
+  "adaptation": "Rust single-interface school_hbct login, PC/Mobile discovery and Cookie keepalive; no upstream network-management script imported",
+  "verification": {
+    "public_source": true,
+    "local_mock": true,
+    "campus_network": false
+  },
+  "not_implemented": [
+    "dynamic AidcAuthAttr3..8 device fingerprint",
+    "PPPoE",
+    "multiple sessions/macvlan/load aggregation",
+    "verified campus logout",
+    "SMS or image captcha",
+    "bound HTTPS"
+  ]
+}

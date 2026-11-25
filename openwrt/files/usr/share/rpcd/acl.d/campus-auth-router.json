@@ -1,0 +1,18 @@
+{
+	"campus-auth-router": {
+		"description": "校园网认证路由器守护进程",
+		"read": {
+			"ubus": {
+				"campus-auth-router": [ "status", "detect_ip", "discover", "ruijie_services", "log_tail", "template_list" ]
+			},
+			"uci": [ "campus-auth-router" ]
+		},
+		"write": {
+			"ubus": {
+				"uci": [ "commit" ],
+				"campus-auth-router": [ "auth", "start", "stop", "restart", "template_import", "template_delete" ]
+			},
+			"uci": [ "campus-auth-router" ]
+		}
+	}
+}

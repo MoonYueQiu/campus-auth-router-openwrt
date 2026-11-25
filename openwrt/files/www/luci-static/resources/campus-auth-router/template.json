@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "name": "示例大学 · 主校区",
+  "protocol": "srun",
+  "auth_url": "https://portal.example.org",
+  "options": {
+    "account_prefix_mode": "auto",
+    "account_suffix_mode": "auto",
+    "srun_auto_acid": "1",
+    "srun_ac_id": "5"
+  }
+}

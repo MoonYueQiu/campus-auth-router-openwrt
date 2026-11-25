@@ -1,0 +1,122 @@
+# 校园网 ePortal 认证守护进程
+#
+# 这个文件装完是空模板，学号密码需要自己填 —— 或者直接在 LuCI 里
+# 「网络 → 校园网认证 → 设置」页填写。
+#
+# 注意：密码在这里是明文存储的。文件权限为 0600，只有 root 可读。
+# 备份配置或截图时请留意。
+
+config campus-auth-router 'main'
+	# 持久化服务开关。设为 0 停止进程并停用开机启动；仍可手动认证一次。
+	option enabled '1'
+
+	# eportal_jsonp、eportal_legacy、srun、feiyoung_hbct、feiyoung_wispr、ruijie_eportal
+	option protocol 'eportal_jsonp'
+	# 由模板设置：generic 使用表单参数，bistu 使用北京信息科技大学 JSONP 参数。
+	option portal_preset 'generic'
+	option wlan_user_mac '000000000000'
+	# 留空表示 IPv4-only；填 auto 自动读取上联 IPv6，也可填固定 IPv6。
+	option wlan_user_ipv6 ''
+	option wlan_user_ssid ''
+	option jsonp_callback 'dr1005'
+	option jsonp_js_version '4.1.3'
+	option jsonp_version '3015'
+	option jsonp_v_mode 'random'
+	option jsonp_extra ''
+	# 老通道 0MKKey 必须从目标请求提取；不使用文档中的猜测值。
+	option legacy_mkkey ''
+	option legacy_params 'R1=0&R2=0&R3=0&R6=0&para=00'
+
+	# SRun Web 参数（BitSrunLoginGo 兼容）。auto_acid/auto_enc 开启时优先探测门户。
+	option srun_ac_id '5'
+	option srun_n '200'
+	option srun_type '1'
+	option srun_enc 'srun_bx1'
+	option srun_os 'Windows 10'
+	option srun_name 'windows'
+	option srun_info_prefix 'SRBX1'
+	option srun_double_stack '0'
+	option srun_auto_acid '1'
+	option srun_auto_enc '1'
+
+	# 飞Young湖北 school_hbct 新门户；旧版 WISPr 使用独立 protocol。
+	option feiyoung_client_type 'pc'
+	option feiyoung_pwd_type '1'
+	option feiyoung_keepalive '1'
+	# 独立于 check_interval 的保活计时，30-3600秒。
+	option feiyoung_keepalive_interval '300'
+
+	# 飞Young旧版 WISPr（protocol=feiyoung_wispr）。
+	option feiyoung_wispr_prefix '!^Mdsc0'
+	# daily=每日密码；static=账号密码原样。
+	option feiyoung_wispr_password_mode 'daily'
+	# 仅允许 AidcAuthAttrN / createAuthorFlag，禁止账号密码。
+	option feiyoung_wispr_extra ''
+
+
+	# 飞Young auth_url 留空自动发现，仅静态密码HTTP新门户。
+	# 认证服务器地址。可以只填主机，会自动补全为
+	# http://<主机>:801/eportal/portal/login
+	# 例：10.0.0.1  或  http://10.0.0.1:801/eportal/portal/login
+	# 怎么找：连着校园网用浏览器打开任意 http 网站，看它跳转到的认证页地址。
+	option auth_url ''
+
+	# 可选：登录页/预请求页完整 URL。留空按协议和模板推导；BISTU 默认 443 /a79.htm。
+	option login_page_url ''
+	# 可选：在线状态查询完整 URL。留空时仅 BISTU 模板默认查询 /drcom/chkstatus。
+	option status_url ''
+	# 锐捷变种：auto/classic/quickauth。
+	option ruijie_variant 'auto'
+	# 密码模式：auto/plain/rsa/rsa_mac/rsa_js/rsa_js_mac。
+	option ruijie_password_mode 'auto'
+	# single=单次编码；double=所有字段双重 URL 编码（仅 classic）。
+	option ruijie_encoding 'single'
+	# 可选 service 值；留空不选择（仅 classic）。
+	option ruijie_service ''
+	# QuickAuth 账号后缀，例如 @kjxyyd；classic 忽略。
+	option ruijie_quickauth_suffix ''
+
+	# 可选：HTTPS 自定义 CA（PEM）。留空使用系统/webpki 根证书；不支持关闭证书校验。
+	option tls_ca_file ''
+	# 可选：门户域名解析覆盖 IPv4。仅 DNS 异常时使用；不是认证 IP。
+	option portal_resolve_ip ''
+	# 可选：HTTPS 连接失败时允许尝试 HTTP:801；证书错误不会降级。默认关闭。
+	option allow_http_fallback '0'
+
+	# 连通性检测地址。建议用一个稳定、响应小的地址。
+	# 部分学校的门户会劫持所有 http 请求，此时用哪个地址都一样。
+	option check_url 'http://www.msftconnecttest.com/connecttest.txt'
+
+	# 检测间隔（秒），1-86400
+	option check_interval '30'
+
+	# 上联接口逻辑名称。可填 wan、wwan 或 auto。
+	# auto 会监听常见 wan/wwan，并以通往门户的内核源 IP 为主。
+	option wan_iface 'auto'
+
+	# 固定认证 IP。留空 = 自动探测（推荐）。
+	# 只有在自动探测出错时才需要手动指定。
+	option fixed_ip ''
+
+	# 运营商仅用于选择模板默认后缀，不直接拼接为后缀。
+	# campus（校园网自有）/ cmcc（移动）/ unicom（联通）/ telecom（电信）
+	option operator 'campus'
+
+	# 账号前缀：auto=按协议默认（JSONP为 ,0,，老通道/SRun为空）；none=明确无前缀；custom=使用下方原文。
+	option account_prefix_mode 'auto'
+	option account_prefix ''
+	# 运营商后缀：auto=按模板映射（BISTU JSONP联通@lt/电信@dx，其他保留通用规则）；none=无后缀；custom=使用下方精确文本。
+	option account_suffix_mode 'auto'
+	option account_suffix ''
+
+	# 学号
+	option student_id ''
+
+	# 密码（明文存储，文件权限 0600）
+	option password ''
+
+	# 认证失败后的重试间隔（秒），1-3600
+	option retry_interval '10'
+
+	# 单轮最多重试几次，1-100。全部失败后进入指数退避，最长 10 分钟。
+	option max_retries '3'

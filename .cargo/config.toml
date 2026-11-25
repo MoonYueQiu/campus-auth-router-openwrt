@@ -1,0 +1,14 @@
+# 交叉编译到 OpenWrt 的链接器配置。
+#
+# rust-lld 由 `scripts/setup-toolchain.sh` 放进 ~/.cargo/bin。
+# Rust 为 musl 目标自带静态 libc.a 与 crt 对象，
+# rust-lld 负责链接。默认 TLS 的 ring 依赖还需要目标架构的 C 编译器。
+
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"

@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "name": "洛阳职业技术学院 · 无线校园网",
+  "protocol": "srun",
+  "auth_url": "http://10.100.0.18",
+  "options": {
+    "account_prefix_mode": "none",
+    "account_suffix_mode": "none",
+    "srun_ac_id": "1",
+    "srun_auto_acid": "0",
+    "srun_auto_enc": "0",
+    "srun_enc": "srun_bx1",
+    "srun_info_prefix": "SRBX1",
+    "srun_n": "200",
+    "srun_type": "1",
+    "srun_double_stack": "0",
+    "srun_os": "Windows 10",
+    "srun_name": "Windows"
+  }
+}

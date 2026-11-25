@@ -1,0 +1,295 @@
+#!/bin/sh
+#
+# ubus 后端。脚本名即 ubus 对象名，所以这个文件必须叫 campus-auth-router。
+#
+# 协议：`list` 子命令向 stdout 输出方法表 JSON；
+#       `call <方法>` 从 stdin 读 JSON 参数、向 stdout 写 JSON 结果。
+#
+# 这里只实现「运行时动作」。配置的读写走 LuCI 内置的 uci RPC —— 配置本来就是 UCI 格式，
+# 再包一层自定义方法纯属多余。
+
+. /usr/share/libubox/jshn.sh
+
+NAME=campus-auth-router
+PROG=/usr/bin/$NAME
+PIDFILE=/var/run/$NAME.pid
+STATUS_FILE=/var/run/$NAME/status.json
+
+list() {
+	json_init
+	json_add_object "template_list"
+	json_close_object
+	json_add_object "template_import"
+	json_add_string "content" "string"
+	json_close_object
+	json_add_object "template_delete"
+	json_add_string "id" "string"
+	json_close_object
+	json_add_object "status"
+	json_close_object
+	json_add_object "auth"
+	json_close_object
+	json_add_object "start"
+	json_close_object
+	json_add_object "stop"
+	json_close_object
+	json_add_object "restart"
+	json_close_object
+	json_add_object "detect_ip"
+	json_close_object
+	json_add_object "ruijie_services"
+	json_close_object
+	json_add_object "discover"
+	json_close_object
+	json_add_object "log_tail"
+	json_add_string "lines" "number"
+	json_close_object
+	json_dump
+}
+
+# 守护进程是否活着。状态文件是它写的，进程没了文件还在，所以得单独看 pid。
+daemon_alive() {
+	local pid
+	[ -r "$PIDFILE" ] || return 1
+	pid=$(cat "$PIDFILE" 2>/dev/null)
+	case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$pid" -gt 1 ] || return 1
+	kill -0 "$pid" 2>/dev/null || return 1
+	# 防止残留 PID 文件指向已经复用该 PID 的其他进程。
+	case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in
+		"$PROG"|"$PROG (deleted)") return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+do_status() {
+	local uptime check_at keepalive_at left version
+	local alive=0 enabled=1 boot_enabled=0 protocol now current_state=stopped current_next=0 output alive_json=false enabled_json=true
+	daemon_alive && alive=1
+	[ "$(uci -q get "$NAME.main.enabled")" = 0 ] && enabled=0
+	[ "$alive" = 1 ] && alive_json=true
+	[ "$enabled" = 1 ] || enabled_json=false
+	/etc/init.d/$NAME enabled >/dev/null 2>&1 && boot_enabled=1
+	protocol=$(uci -q get "$NAME.main.protocol")
+	[ -n "$protocol" ] || protocol=eportal_jsonp
+	now=$(date +%s 2>/dev/null || echo 0)
+
+	json_init
+	if [ -r "$STATUS_FILE" ]; then
+		json_load "$(cat "$STATUS_FILE" 2>/dev/null)" 2>/dev/null || json_init
+		json_get_var current_state state
+		json_get_var current_next next_check_secs
+		if [ "$alive" = 1 ] && read -r uptime _ < /proc/uptime; then
+			uptime=${uptime%%.*}
+			json_get_var check_at next_check_uptime
+			case "$check_at" in ''|*[!0-9]*) ;; *)
+				current_next=$((check_at - uptime))
+				[ "$current_next" -ge 0 ] || current_next=0
+				json_add_int next_check_secs "$current_next"
+			;; esac
+			json_get_var keepalive_at next_keepalive_uptime
+			case "$keepalive_at" in ''|*[!0-9]*) ;; *)
+				if json_select session; then
+					left=$((keepalive_at - uptime))
+					[ "$left" -ge 0 ] || left=0
+					json_add_int next_keepalive_secs "$left"
+					json_select ..
+				fi
+			;; esac
+		fi
+	fi
+	[ -n "$current_state" ] || current_state=monitoring
+	json_add_boolean "running" "$alive"
+	json_add_boolean "enabled" "$enabled"
+	json_add_boolean "boot_enabled" "$boot_enabled"
+	json_add_string "protocol" "$protocol"
+	json_add_int "schema_version" 2
+	json_add_int "updated_at" "$now"
+	# 覆盖快照中可能残留的运行态，避免停止/升级后嵌套 service 与顶层字段不一致。
+	json_add_object "service"
+	json_add_boolean "running" "$alive"
+	json_add_boolean "enabled" "$enabled"
+	[ "$alive" = 1 ] || current_state=stopped
+	[ "$alive" = 1 ] || current_next=0
+	json_add_string "state" "$current_state"
+	json_add_int "next_check_secs" "$current_next"
+	json_close_object
+	if [ "$alive" = 0 ]; then
+		json_add_string "state" "stopped"
+		json_add_int "next_check_secs" 0
+	fi
+	# 停止或升级后仍展示当前安装版本，而非旧快照的版本。
+	if ! read -r version < /usr/share/campus-auth-router/VERSION 2>/dev/null || [ -z "$version" ]; then
+		version=$("$PROG" --version 2>/dev/null)
+		version=${version##* }
+	fi
+	json_add_string "version" "$version"
+	# json_load 后再次创建同名对象在旧版 jshn 上可能复用表编号，只留下第一个成员；
+	# 压缩后做一次受限替换，确保嵌套 service 始终反映真实进程状态。
+	json_compact
+	output=$(json_dump)
+	output=$(printf '%s\n' "$output" | sed -E "s#\"service\": \{[^}]*\}#\"service\": { \"running\": $alive_json, \"enabled\": $enabled_json, \"state\": \"$current_state\", \"next_check_secs\": $current_next }#")
+	printf '%s\n' "$output"
+}
+
+do_service() {
+	local action="$1" ok=1 msg desired=1 i=0 running=0
+	[ "$action" = stop ] && desired=0
+	# 参数来自固定分支，不接受前端传入命令或 shell 文本。
+	if ! uci -q set "$NAME.main.enabled=$desired" || ! uci -q commit "$NAME"; then
+		ok=0; msg="保存服务开关失败，请检查配置文件"
+	elif [ "$action" = stop ]; then
+		/etc/init.d/$NAME disable >/dev/null 2>&1 || ok=0
+		/etc/init.d/$NAME stop >/dev/null 2>&1 || ok=0
+		msg="已停止守护，并关闭开机自启动；校园网在线会话不会注销"
+	else
+		/etc/init.d/$NAME enable >/dev/null 2>&1 || ok=0
+		/etc/init.d/$NAME "$action" >/dev/null 2>&1 || ok=0
+		msg="已启动守护，并开启开机自启动"
+		[ "$action" = restart ] && msg="已重启守护，并开启开机自启动"
+	fi
+	# procd 异步起停，短暂等待 PID 状态收敛；不等待认证完成。
+	while [ "$i" -lt 3 ]; do
+		running=0
+		daemon_alive && running=1
+		[ "$running" = "$desired" ] && break
+		i=$((i + 1))
+		sleep 1
+	done
+	if [ "$ok" = 0 ] || [ "$running" != "$desired" ]; then
+		ok=0
+		[ -n "$msg" ] || msg="服务控制失败"
+		msg="$msg；操作未完全完成，请查看日志和实际进程状态"
+	fi
+	json_init
+	json_add_boolean "ok" "$ok"
+	json_add_boolean "running" "$running"
+	json_add_string "msg" "$msg"
+	json_dump
+}
+
+do_auth() {
+	local res kind ok=0 pid slot id tmp
+	if daemon_alive; then
+		pid=$(cat "$PIDFILE")
+		slot="${STATUS_FILE%/*}/manual-$pid"
+		id=$(cat /proc/sys/kernel/random/uuid) || return 1
+		json_init
+		# Publish a complete ID atomically. Concurrent callers cannot claim the same result.
+		mkdir -p "${STATUS_FILE%/*}" || return 1
+		tmp=$(mktemp "${slot}.XXXXXX") || return 1
+		if printf '%s\n' "$id" > "$tmp" && ln "$tmp" "$slot" 2>/dev/null; then
+			if kill -USR1 "$pid" 2>/dev/null; then
+				json_add_boolean "ok" 1
+				json_add_string "kind" "queued"
+				json_add_string "request_id" "$id"
+			else
+				rm -f "$slot"
+				json_add_boolean "ok" 0
+				json_add_string "msg" "守护进程已退出，请重试"
+			fi
+		else
+			json_add_boolean "ok" 0
+			json_add_string "msg" "已有认证测试进行中，请稍后重试"
+		fi
+		rm -f "$tmp"
+		json_dump
+		return 0
+	fi
+
+	# 守护进程没在跑，退回一次性认证
+	res=$("$PROG" auth --json 2>/dev/null)
+	if [ -n "$res" ]; then
+		json_init
+		json_load "$res" 2>/dev/null || json_init
+		json_get_var kind "kind"
+		case "$kind" in success|already_online) ok=1 ;; esac
+		json_add_boolean "ok" "$ok"
+		json_dump
+	else
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "kind" "error"
+		json_add_string "msg" "守护进程未运行，且一次性认证执行失败"
+		json_dump
+	fi
+}
+
+do_detect_ip() {
+	"$PROG" detect-ip --json 2>/dev/null || {
+		json_init
+		json_add_string "error" "detect-ip 执行失败"
+		json_dump
+	}
+}
+
+do_discover() {
+	local result
+	result=$("$PROG" discover --json 2>/dev/null)
+	if [ -n "$result" ] && json_load "$result" 2>/dev/null; then
+		printf '%s\n' "$result"
+	else
+		json_init
+		json_add_boolean "ok" 0
+		json_add_string "error" "门户探测失败，请先确认上联已获取地址"
+		json_dump
+	fi
+}
+
+do_log_tail() {
+	local lines=200 tmp
+
+	json_get_var lines "lines"
+	case "$lines" in
+		''|*[!0-9]*) lines=200 ;;
+	esac
+	[ "$lines" -ge 1 ] 2>/dev/null || lines=200
+	[ "$lines" -le 2000 ] 2>/dev/null || lines=2000
+
+	# 用 grep 按内容过滤而不是 `logread -e`：后者只匹配 syslog 的 tag，
+	# 而 procd 转发 stderr 时用的 tag 未必就是服务名。按内容过滤两种情况都能覆盖。
+	tmp=$(mktemp)
+	logread 2>/dev/null | grep -F "$NAME" | tail -n "$lines" > "$tmp"
+
+	json_init
+	json_add_array "log"
+	# 注意：这里必须是重定向而不是管道。管道会让 while 跑在子 shell 里，
+	# 那样 json_add_string 的结果全都丢在子 shell 中，最后只会得到一个空数组。
+	while IFS= read -r line; do
+		json_add_string "" "$line"
+	done < "$tmp"
+	json_close_array
+	json_dump
+
+	rm -f "$tmp"
+}
+
+call() {
+	local method="$1" args
+
+	case "$method" in
+		template_list|template_import|template_delete) "$PROG" "$method"; return 0 ;;
+	esac
+	args=$(cat)  # 必须先读掉 stdin，否则 rpcd 写参数时会收到 SIGPIPE
+
+	case "$method" in
+		status)    do_status ;;
+		start|stop|restart) do_service "$method" ;;
+		auth)      do_auth ;;
+		detect_ip) do_detect_ip ;;
+		discover)  do_discover ;;
+		ruijie_services) "$PROG" ruijie-services --json 2>/dev/null || printf '%s\n' '{"state":"config_error"}' ;;
+		log_tail)  json_init; json_load "$args" 2>/dev/null; do_log_tail ;;
+		*)
+			json_init
+			json_add_string "error" "未知方法: $method"
+			json_dump
+			;;
+	esac
+}
+
+case "$1" in
+	list) list ;;
+	call) call "$2" ;;
+	*)    exit 1 ;;
+esac

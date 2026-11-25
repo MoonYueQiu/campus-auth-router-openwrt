@@ -1,0 +1,71 @@
+name: Test and release IPKs
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test on the minimum Rust version
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          cargo +1.88.0 test --workspace --locked -- --test-threads=1
+      - name: Test LuCI, HAR import and service control
+        run: |
+          for script in scripts/tests/*.js; do node "$script" || exit 1; done
+          python3 scripts/tests/test-service-control.py
+      - name: Check dependency notices
+        run: python3 scripts/third-party-notices.py --check
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check release version
+        run: test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl,armv7-unknown-linux-musleabihf
+
+      - name: Install cross compilers
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          echo "$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf
+
+      - name: Build the Redmi AC2100 IPK
+        working-directory: ${{ runner.temp }}
+        run: |
+          name=immortalwrt-toolchain-24.10.6-ramips-mt7621_gcc-13.3.0_musl.Linux-x86_64
+          curl --fail --location --retry 3 -o "$name.tar.zst" "https://downloads.immortalwrt.org/releases/24.10.6/targets/ramips/mt7621/$name.tar.zst"
+          echo "4afa52d79ce3e993b484f5a6db2863032af48acddf0d402690e2750563d66f36  $name.tar.zst" | sha256sum --check
+          tar --zstd -xf "$name.tar.zst"
+          TOOLCHAIN_ROOT="$PWD/$name/toolchain-mipsel_24kc_gcc-13.3.0_musl" sh "$GITHUB_WORKSPACE/scripts/build-ipk-linux.sh" --target mipsel-unknown-linux-musl --arch mipsel_24kc
+
+      - name: Build ARM and x86 IPKs
+        env:
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          CC_armv7_unknown_linux_musleabihf: arm-linux-gnueabihf-gcc
+        run: bash scripts/build-all.sh
+
+      - name: Verify and publish the five release IPKs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          packages=(dist/campus-auth-router_"$(cat VERSION)"-1_{mipsel_24kc,x86_64,aarch64_cortex-a53,aarch64_cortex-a72,arm_cortex-a7_neon-vfpv4}.ipk)
+          python3 scripts/verify-ipk.py "${packages[@]}"
+          gh release create "$GITHUB_REF_NAME" "${packages[@]}" THIRD-PARTY-NOTICES.txt --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

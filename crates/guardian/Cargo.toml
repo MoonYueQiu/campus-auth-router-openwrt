@@ -1,0 +1,36 @@
+[package]
+name = "campus-auth-router"
+description = "校园网 ePortal 认证守护进程（OpenWrt）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "campus-auth-router"
+path = "src/main.rs"
+
+[lib]
+name = "guardian"
+path = "src/lib.rs"
+
+[features]
+# BISTU 当前 Web 门户强制使用 HTTPS :802，因此发行构建默认启用 TLS。
+default = ["tls"]
+
+# 可选 TLS。开启后会引入 ureq + rustls + ring，而 ring 含手写汇编和 C 代码，
+# 交叉编译到 aarch64-unknown-linux-musl 时必须额外准备 C 交叉工具链。
+# 仍可用 `--no-default-features` 生成不带 TLS 的精简构建，仅适用于纯 HTTP 门户。
+tls = ["dep:ureq", "dep:webpki-roots"]
+
+[dependencies]
+serde_json = "1"
+md-5 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+num-bigint = "0.4"
+libc = "0.2"
+signal-hook = "0.3"
+ureq = { version = "2", optional = true, default-features = false, features = ["tls"] }
+webpki-roots = { version = "0.26", optional = true }
+scraper = { version = "0.23", default-features = false }
