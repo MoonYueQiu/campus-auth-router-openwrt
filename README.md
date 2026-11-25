@@ -66,3 +66,7 @@ python3 scripts/tests/test-service-control.py
 发行包附带 Rust 依赖的许可与源码地址，安装后位于 `/usr/share/campus-auth-router/THIRD-PARTY-NOTICES.txt.gz`。[第三方许可](THIRD-PARTY-NOTICES.txt)
 
 本项目采用 MIT 许可证。安装包在 `/usr/share/campus-auth-router/LICENSE` 提供许可证原文。[LICENSE](LICENSE)
+
+## 免责声明
+
+请仅使用本工具将自己的设备接入已获授权使用的校园网，并遵守所在学校及网络运营商关于账号使用和路由器接入的规定。
