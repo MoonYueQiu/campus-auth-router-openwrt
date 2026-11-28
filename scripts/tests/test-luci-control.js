@@ -64,7 +64,17 @@ const view = new Function('view', 'poll', 'rpc', 'uci', 'ui', 'dom', 'E', '_', '
     view.update({running:false, protocol:'feiyoung_hbct', session:{active:true, next_keepalive_secs:299}});
     assert.equal(rowText('HTTP会话'), '未建立或已停止');
     assert.equal(rowText('下次保活'), '—');
-    console.log('LuCI 启停、重复点击、飞Young出口/保活及停止后历史会话检查通过');
+    view.update({running:true, enabled:true, protocol:'ruijie_eportal', ruijie_variant:'sam_sso'});
+    assert.equal(rowText('认证协议'), '锐捷 SAM / SSO（一期仅识别）');
+    assert.match(String(rowText('适配验证')), /不下发账号密码/);
+    view.update({running:true, enabled:true, protocol:'ruijie_eportal', ruijie_variant:'auto',
+        ruijie_sam_recognition:true, endpoint:{login:'http://portal.example/portal/entry/pc/authenticate'}});
+    assert.equal(rowText('认证协议'), '锐捷 SAM / SSO（自动，一期仅识别）');
+    assert.match(String(rowText('适配验证')), /不下发账号密码/);
+    view.update({running:true, enabled:true, protocol:'ruijie_eportal', ruijie_variant:'auto',
+        endpoint:{login:'http://portal.example/sam-sso/login/extra'}});
+    assert.equal(rowText('认证协议'), '锐捷 ePortal（自动）');
+    console.log('LuCI 启停、重复点击、飞Young出口/保活、SAM范围及停止后历史会话检查通过');
 })().catch(err => { console.error(err); process.exitCode = 1; });
 
 const logSource = fs.readFileSync(path.join(__dirname, '../../openwrt/files/www/luci-static/resources/view/campus-auth-router/log.js'), 'utf8');

@@ -93,9 +93,20 @@ pub fn build_login_url(cfg: &Config, ip: &str, callback: &str, ac: Option<(&str,
         _ => cfg.jsonp_version.clone(),
     };
     let overrides = jsonp_params(&cfg.jsonp_extra).unwrap_or_default();
+    let override_value = |key, default| {
+        overrides
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map_or(default, |(_, v)| *v)
+    };
+    let controller = [
+        ("wlan_ac_ip", override_value("wlan_ac_ip", ac_ip)),
+        ("wlan_ac_name", override_value("wlan_ac_name", ac_name)),
+    ];
+    // Business-mode portals put these two fields ahead of jsVersion.
+    let business = overrides.iter().any(|(k, _)| *k == "business_type");
+    let is_business = |key: &str| business && matches!(key, "authex_enable" | "business_type");
     let defaults = [
-        ("wlan_ac_ip", ac_ip),
-        ("wlan_ac_name", ac_name),
         ("jsVersion", cfg.jsonp_js_version.as_str()),
         ("terminal_type", "1"),
         ("lang", "zh-cn"),
@@ -119,7 +130,16 @@ pub fn build_login_url(cfg: &Config, ip: &str, callback: &str, ac: Option<(&str,
         urlencode(&ipv6),
         mac,
     );
-    for (key, value) in fields.chain(ssid).chain(overrides.iter().copied()) {
+    let extra = overrides.iter().copied();
+    for (key, value) in controller
+        .into_iter()
+        .chain(extra.clone().filter(|(k, _)| is_business(k)))
+        .chain(fields)
+        .chain(ssid)
+        .chain(
+            extra.filter(|(k, _)| !matches!(*k, "wlan_ac_ip" | "wlan_ac_name") && !is_business(k)),
+        )
+    {
         url.push('&');
         url.push_str(key);
         url.push('=');
@@ -145,12 +165,7 @@ fn resolve_ipv6(cfg: &Config) -> Option<String> {
 }
 
 fn bistu_is_online(body: &str) -> bool {
-    let parsed = serde_json::from_str::<Value>(body).ok().or_else(|| {
-        body.find('{')
-            .and_then(|start| body.rfind('}').map(|end| &body[start..=end]))
-            .and_then(|json| serde_json::from_str::<Value>(json).ok())
-    });
-    parsed.and_then(|v| v.get("result").and_then(Value::as_i64)) == Some(1)
+    json_object(body).and_then(|v| integer(v.get("result")?)) == Some(1)
 }
 
 pub fn normalize_mac(value: &str) -> Option<String> {
@@ -195,6 +210,7 @@ pub fn jsonp_params(value: &str) -> Result<Vec<(&str, &str)>, &'static str> {
     const ALLOWED: &[&str] = &[
         "wlan_vlan_id",
         "authex_enable",
+        "business_type",
         "wlan_ac_ip",
         "wlan_ac_name",
         "terminal_type",
@@ -319,16 +335,39 @@ pub fn redact_password(url: &str) -> String {
     format!("{}***{}", &url[..val_start], &url[val_end..])
 }
 
-/// 解析 JSONP `dr1005({...})` 提取 result/ret_code/msg。
+/// Parse a complete JSON object or a JSONP callback, without accepting fragments in HTML.
+pub(crate) fn json_object(text: &str) -> Option<Value> {
+    let text = text.trim().trim_start_matches('\u{feff}').trim();
+    let text = text.strip_prefix("/**/").unwrap_or(text).trim_start();
+    let data = if text.starts_with('{') {
+        text
+    } else {
+        let call = text.strip_suffix(';').unwrap_or(text).trim_end();
+        let (name, rest) = call.split_once('(')?;
+        if name.trim().is_empty()
+            || !name
+                .trim()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_$.".contains(&b))
+        {
+            return None;
+        }
+        rest.strip_suffix(')')?
+    };
+    let value: Value = serde_json::from_str(data).ok()?;
+    value.is_object().then_some(value)
+}
+
+fn integer(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+}
+
 fn parse_jsonp(text: &str) -> Option<(i64, Option<i64>, String)> {
-    let start = text.find('(')?;
-    let end = text.rfind(')')?;
-    if start >= end {
-        return None;
-    }
-    let v: Value = serde_json::from_str(&text[start + 1..end]).ok()?;
-    let result = v.get("result")?.as_i64()?;
-    let ret_code = v.get("ret_code").and_then(|r| r.as_i64());
+    let v = json_object(text)?;
+    let result = integer(v.get("result")?)?;
+    let ret_code = v.get("ret_code").and_then(integer);
     let msg = v
         .get("msg")
         .and_then(|m| m.as_str())
@@ -339,15 +378,32 @@ fn parse_jsonp(text: &str) -> Option<(i64, Option<i64>, String)> {
 
 /// 根据 JSONP 响应判定认证结果。
 pub fn interpret(jsonp: &str) -> AuthOutcome {
-    match parse_jsonp(jsonp) {
+    let parsed = parse_jsonp(jsonp);
+    if let Some((result, code, _)) = &parsed {
+        log_info!(
+            "Dr.COM 响应：result={result}，ret_code={}",
+            code.map(|c| c.to_string())
+                .unwrap_or_else(|| "未提供".into())
+        );
+    }
+    match parsed {
         Some((1, _msg, _)) => AuthOutcome::Success,
         Some((0, Some(2), _msg)) => AuthOutcome::AlreadyOnline,
-        Some((0, _, msg)) => AuthOutcome::Failed { msg },
+        Some((0, code, msg)) => AuthOutcome::Failed {
+            msg: if msg.is_empty() {
+                format!(
+                    "门户拒绝认证（ret_code={}）",
+                    code.map(|v| v.to_string()).unwrap_or_else(|| "未知".into())
+                )
+            } else {
+                msg
+            },
+        },
         Some((code, _, _)) => AuthOutcome::Failed {
             msg: format!("未知 result={code}"),
         },
         None => AuthOutcome::Failed {
-            msg: "响应非 JSONP".into(),
+            msg: "未识别门户登录响应，缺少有效的 JSON 或 JSONP result 字段".into(),
         },
     }
 }
@@ -475,6 +531,67 @@ fn push_unique(out: &mut Vec<String>, ip: &str) {
     }
 }
 
+#[derive(Default)]
+struct LoginPage {
+    cookies: crate::web::CookieJar,
+    page: Option<url::Url>,
+}
+
+impl LoginPage {
+    fn get(
+        &mut self,
+        cfg: &Config,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<http::Response, http::Error> {
+        let (scheme, host, _, path) =
+            http::parse_url(url).ok_or_else(|| http::Error::BadUrl("登录地址无效".into()))?;
+        let cookie = self.cookies.header(scheme, &host, &path);
+        let reference = self.page.as_ref().and_then(|page| {
+            let target = url::Url::parse(url).ok()?;
+            if page.scheme() == "https" && target.scheme() == "http" {
+                return None;
+            }
+            if page.origin() == target.origin() {
+                Some(page.as_str().to_owned())
+            } else {
+                Some(format!("{}/", page.origin().ascii_serialization()))
+            }
+        });
+        let mut headers = Vec::new();
+        for (key, value) in [
+            ("Cookie", cookie.as_str()),
+            ("Referer", reference.as_deref().unwrap_or("")),
+            ("User-Agent", cfg.jsonp_user_agent.as_str()),
+            ("Accept-Language", cfg.jsonp_accept_language.as_str()),
+        ] {
+            if !value.is_empty() {
+                headers.push((key, value));
+            }
+        }
+        http::get_with_headers(url, timeout, &headers, &cfg.http_options())
+    }
+
+    fn visit(&mut self, cfg: &Config, timeout: Duration) {
+        let address = cfg.login_page_url();
+        // A configured page is the referring document, including when a separate
+        // preflight GET is unavailable. Never forward a fragment or URL userinfo.
+        if let (Ok(response), Some((_, host, _, path))) =
+            (self.get(cfg, &address, timeout), http::parse_url(&address))
+        {
+            if let Err(reason) = self.cookies.receive(&host, &path, &response) {
+                log_warn!("登录页 Cookie 处理提示：{reason}");
+            }
+        }
+        self.page = url::Url::parse(&address)
+            .ok()
+            .filter(|u| u.username().is_empty() && u.password().is_none());
+        if let Some(page) = &mut self.page {
+            page.set_fragment(None);
+        }
+    }
+}
+
 fn authenticate_with_ip(cfg: &Config, ip: &str, ac: (&str, &str)) -> AuthOutcome {
     /// 连门户通常是内网一跳，5s 足够
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -492,24 +609,26 @@ fn authenticate_with_ip(cfg: &Config, ip: &str, ac: (&str, &str)) -> AuthOutcome
     if let Some(status_url) = cfg.status_url() {
         if let Ok(resp) = http::get_with(&status_url, CONNECT_TIMEOUT, &options) {
             if (200..300).contains(&resp.status) && bistu_is_online(&resp.body) {
-                log_info!("状态查询确认门户会话已在线");
-                return AuthOutcome::AlreadyOnline;
+                if crate::netcheck::check(&cfg.check_url, CONNECT_TIMEOUT)
+                    == crate::netcheck::NetStatus::Connected
+                {
+                    log_info!("状态查询及出口检测确认已在线");
+                    return AuthOutcome::AlreadyOnline;
+                }
+                log_info!("门户状态仍显示在线，但出口未通，继续登录");
             }
         }
     }
 
-    // 先 GET 一次登录页，与上游行为一致。注意 http.rs 没有 cookie jar，所以这次请求
-    // 带不上 PHPSESSID —— 上游用 ureq 时也没开 cookies feature，行为相同。
-    // 保留它是因为部分门户会在登录页被访问时登记客户端；失败不影响后续认证。
-    let _ = http::get_with(&cfg.login_page_url(), CONNECT_TIMEOUT, &options);
-
+    let mut page = LoginPage::default();
+    page.visit(cfg, CONNECT_TIMEOUT);
     let url = build_login_url(cfg, ip, &cfg.jsonp_callback, Some(ac));
     log_info!("认证请求: {}", crate::web::public_url(&url));
 
-    match http::get_with(&url, READ_TIMEOUT, &options) {
-        Ok(resp) => interpret_login_response(&url, resp),
+    match page.get(cfg, &url, READ_TIMEOUT) {
+        Ok(resp) => interpret_login_response(resp),
         Err(error) => {
-            if let Some(outcome) = try_http_fallback(cfg, ip, ac, &options, &error) {
+            if let Some(outcome) = try_http_fallback(cfg, ip, ac, &mut page, &error) {
                 return outcome;
             }
             AuthOutcome::NetworkError {
@@ -519,17 +638,14 @@ fn authenticate_with_ip(cfg: &Config, ip: &str, ac: (&str, &str)) -> AuthOutcome
     }
 }
 
-/// 把 HTTP 响应转成认证结果；非 2xx 且非 JSONP 时报网络错误。
-fn interpret_login_response(_url: &str, resp: http::Response) -> AuthOutcome {
-    log_info!("HTTP {}", resp.status);
-    match interpret(&resp.body) {
-        AuthOutcome::Failed { msg } if !(200..300).contains(&resp.status) => {
-            AuthOutcome::NetworkError {
-                msg: format!("HTTP {} - {msg}", resp.status),
-            }
-        }
-        other => other,
+fn interpret_login_response(resp: http::Response) -> AuthOutcome {
+    log_info!("登录请求返回 HTTP {}", resp.status);
+    if !(200..300).contains(&resp.status) {
+        return AuthOutcome::NetworkError {
+            msg: format!("登录请求返回 HTTP {}", resp.status),
+        };
     }
+    interpret(&resp.body)
 }
 
 /// 仅 ePortal JSONP、仅连接类失败、且用户显式开启时才回退到 HTTP:801。
@@ -538,7 +654,7 @@ fn try_http_fallback(
     cfg: &Config,
     ip: &str,
     ac: (&str, &str),
-    options: &http::HttpOptions,
+    page: &mut LoginPage,
     error: &http::Error,
 ) -> Option<AuthOutcome> {
     if !cfg.allow_http_fallback || cfg.protocol != "eportal_jsonp" {
@@ -559,8 +675,8 @@ fn try_http_fallback(
     let mut fallback_cfg = cfg.clone();
     fallback_cfg.auth_url = fallback_url;
     let login_url = build_login_url(&fallback_cfg, ip, &fallback_cfg.jsonp_callback, Some(ac));
-    match http::get_with(&login_url, Duration::from_secs(10), options) {
-        Ok(resp) => Some(interpret_login_response(&login_url, resp)),
+    match page.get(&fallback_cfg, &login_url, Duration::from_secs(10)) {
+        Ok(resp) => Some(interpret_login_response(resp)),
         Err(fallback_error) => {
             log_warn!("HTTP 回退也失败: {fallback_error}");
             None
@@ -665,10 +781,19 @@ mod tests {
     }
 
     #[test]
-    fn interpret_success_has_no_ret_code() {
-        // result 为字符串时按失败处理（服务端不会这样发；防御性）
-        let o = interpret(r#"dr1005({"result":"1","msg":"ok"});"#);
-        assert!(matches!(o, AuthOutcome::Failed { .. }));
+    fn numeric_strings_plain_json_and_jsonp_are_supported() {
+        assert_eq!(
+            interpret(r#"dr1005({"result":"1","msg":"ok"});"#),
+            AuthOutcome::Success
+        );
+        assert_eq!(
+            interpret("\u{feff} {\"result\":\"0\",\"ret_code\":\"2\"}"),
+            AuthOutcome::AlreadyOnline
+        );
+        assert!(matches!(
+            interpret(r#"<script>cb({"result":1})</script>"#),
+            AuthOutcome::Failed { .. }
+        ));
     }
 
     #[test]
@@ -784,12 +909,12 @@ mod tests {
             allow_http_fallback: true,
             ..Config::default()
         };
-        let options = cfg.http_options();
+        let mut page = LoginPage::default();
         assert!(try_http_fallback(
             &cfg,
             "10.0.0.1",
             ("", ""),
-            &options,
+            &mut page,
             &http::Error::Tls("bad ca".into())
         )
         .is_none());
@@ -797,7 +922,7 @@ mod tests {
             &cfg,
             "10.0.0.1",
             ("", ""),
-            &options,
+            &mut page,
             &http::Error::BadUrl("bad".into())
         )
         .is_none());
@@ -806,7 +931,7 @@ mod tests {
             &cfg,
             "10.0.0.1",
             ("", ""),
-            &options,
+            &mut page,
             &http::Error::Connect("down".into())
         )
         .is_none());

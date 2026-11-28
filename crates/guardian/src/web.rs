@@ -14,6 +14,11 @@ struct Cookie {
 pub struct Client {
     pub binding: Binding,
     ua: String,
+    jar: CookieJar,
+}
+
+#[derive(Default)]
+pub(crate) struct CookieJar {
     cookies: Vec<Cookie>,
 }
 
@@ -22,29 +27,13 @@ impl Client {
         Self {
             binding,
             ua: ua.into(),
-            cookies: Vec::new(),
+            jar: CookieJar::default(),
         }
     }
 
     pub fn request(&mut self, url: &str, body: Option<&str>) -> Result<Response, String> {
         let (scheme, host, _, path) = http::parse_url(url).ok_or("门户 URL 格式错误")?;
-        self.cookies
-            .retain(|c| c.expires.is_none_or(|e| e > Instant::now()));
-        let mut matching: Vec<_> = self
-            .cookies
-            .iter()
-            .filter(|c| {
-                c.host.eq_ignore_ascii_case(&host)
-                    && cookie_path_matches(&c.path, path.split('?').next().unwrap_or("/"))
-                    && (!c.secure || scheme == http::Scheme::Https)
-            })
-            .collect();
-        matching.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
-        let cookie = matching
-            .iter()
-            .map(|c| format!("{}={}", c.name, c.value))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let cookie = self.jar.header(scheme, &host, &path);
         let mut headers = vec![("User-Agent", self.ua.as_str())];
         if !cookie.is_empty() {
             headers.push(("Cookie", cookie.as_str()));
@@ -64,14 +53,46 @@ impl Client {
             http::Error::TlsNotBuilt => "当前发行包不支持 TLS".to_string(),
             _ => "门户 HTTP 响应不完整、不支持或请求失败".to_string(),
         })?;
+        self.jar.receive(&host, &path, &response)?;
+        Ok(response)
+    }
+}
+
+impl CookieJar {
+    pub(crate) fn header(&mut self, scheme: http::Scheme, host: &str, path: &str) -> String {
+        self.cookies
+            .retain(|c| c.expires.is_none_or(|e| e > Instant::now()));
+        let mut matching: Vec<_> = self
+            .cookies
+            .iter()
+            .filter(|c| {
+                c.host.eq_ignore_ascii_case(host)
+                    && cookie_path_matches(&c.path, path.split('?').next().unwrap_or("/"))
+                    && (!c.secure || scheme == http::Scheme::Https)
+            })
+            .collect();
+        matching.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
+        matching
+            .iter()
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    pub(crate) fn receive(
+        &mut self,
+        host: &str,
+        path: &str,
+        response: &Response,
+    ) -> Result<(), String> {
         for (_, value) in response
             .headers
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case("Set-Cookie"))
         {
-            self.store_cookie(&host, &path, value)?;
+            self.store_cookie(host, path, value)?;
         }
-        Ok(response)
+        Ok(())
     }
 
     fn store_cookie(&mut self, host: &str, request_path: &str, raw: &str) -> Result<(), String> {
@@ -184,7 +205,9 @@ pub fn resolve_url(reference: &str, location: &str) -> Option<String> {
     } else {
         let base = origin(reference)?;
         let (_, _, _, path) = http::parse_url(reference)?;
-        if location.starts_with('/') {
+        if location.is_empty() || location.starts_with('#') {
+            format!("{base}{path}{location}")
+        } else if location.starts_with('/') {
             format!("{base}{location}")
         } else if location.starts_with('?') {
             format!("{base}{}{location}", path.split('?').next()?)
@@ -222,7 +245,14 @@ pub fn resolve_url(reference: &str, location: &str) -> Option<String> {
 }
 
 pub fn public_url(url: &str) -> String {
-    url.split(['?', '#']).next().unwrap_or("").into()
+    // 查询、片段和路径分号参数都可能携带会话或令牌；日志与状态只保留路径。
+    url.split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .into()
 }
 
 pub fn html_unescape(value: &str) -> String {
@@ -239,13 +269,7 @@ mod tests {
     use super::*;
     #[test]
     fn cookie_scope_deletion_and_redirects() {
-        let mut client = Client::new(
-            Binding {
-                device: String::new(),
-                ip: "127.0.0.1".parse().unwrap(),
-            },
-            "test",
-        );
+        let mut client = CookieJar::default();
         client
             .store_cookie("campus", "/auth/index", "SID=secret; Path=/auth; HttpOnly")
             .unwrap();
@@ -268,5 +292,9 @@ mod tests {
         );
         assert!(resolve_url("http://campus/", "javascript:bad").is_none());
         assert!(resolve_url("http://campus/", "http://user:pass@evil/").is_none());
+        assert_eq!(
+            public_url("http://campus/a;jsessionid=secret?token=secret#frag"),
+            "http://campus/a"
+        );
     }
 }

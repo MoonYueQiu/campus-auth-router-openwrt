@@ -94,12 +94,15 @@ def verify(path):
     assert 'maxlength = 64' in settings and 'accountComponentError' in settings
     assert 'range(1,86400)' in settings and 'range(30,3600)' in settings
     assert 'captcha_enabled' not in settings and 'captcha_type' not in settings
-    for field in ('login_page_url', 'status_url', 'tls_ca_file', 'portal_resolve_ip', 'allow_http_fallback'):
+    for field in ('jsonp_user_agent', 'jsonp_accept_language', 'jsonp_auto_profile', 'login_page_url', 'status_url', 'tls_ca_file', 'portal_resolve_ip', 'allow_http_fallback'):
         assert field in settings, f'missing LuCI endpoint field: {field}'
     for field in ('ruijie_variant', 'ruijie_password_mode', 'ruijie_encoding', 'ruijie_service', 'ruijie_quickauth_suffix',
                   'feiyoung_wispr_prefix', 'feiyoung_wispr_password_mode', 'feiyoung_wispr_extra'):
         assert field in settings, f'missing LuCI Ruijie field: {field}'
     assert '锐捷 ePortal' in settings and '锐捷 ePortal' in overview
+    assert "'sam_sso'" in settings and 'SAM/SSO 验证范围' in settings
+    assert "'cuit_cas'" in settings and "'cuit_cas'" in overview
+    assert 'SAM / SSO' in overview
     assert 'Dr.COM 新版 JSONP' in settings, 'missing Dr.COM protocol label'
     assert '飞Young 旧版 WISPr' in settings, 'missing WISPr protocol label'
     assert "form.HiddenValue, 'portal_preset'" in settings
@@ -128,12 +131,15 @@ def verify(path):
     for name in ('harimport', 'discovery'):
         source = data[f'www/luci-static/resources/campus-auth-router/{name}.js'][1].decode()
         assert "'require uci';" not in source and 'this.fill' in source
+    har_source = data[resources + 'har.js'][1].decode()
+    assert 'samKind' in har_source and "delete patch.auth_url" in har_source
     assert 'www/luci-static/resources/view/campus-auth-router/about.js' not in data
     defaults = data['etc/config/campus-auth-router'][1].decode()
     assert "option feiyoung_keepalive_interval '300'" in defaults
     assert "option captcha_enabled" not in defaults
     assert "option protocol 'eportal_jsonp'" in defaults, 'existing default must be preserved'
-    for option in ('login_page_url', 'status_url', 'tls_ca_file', 'portal_resolve_ip', 'allow_http_fallback',
+    assert 'sam_sso' in defaults
+    for option in ('jsonp_user_agent', 'jsonp_accept_language', 'jsonp_auto_profile', 'login_page_url', 'status_url', 'tls_ca_file', 'portal_resolve_ip', 'allow_http_fallback',
                    'ruijie_variant', 'ruijie_password_mode', 'ruijie_encoding', 'ruijie_service', 'ruijie_quickauth_suffix',
                    'feiyoung_wispr_prefix', 'feiyoung_wispr_password_mode', 'feiyoung_wispr_extra'):
         assert f"option {option} " in defaults, f'missing option: {option}'

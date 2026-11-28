@@ -63,7 +63,12 @@ return baseclass.extend({
 		var kind = r.result_kind === 'portal' ? 'warning' : r.result_kind === 'no_portal' ? 'info' : 'danger';
 		var title = r.result_kind === 'portal' ? '发现认证门户' : r.result_kind === 'no_portal' ? '网络已连通，未发现认证门户' : '网络状态需要进一步确认';
 		var protocols = (r.protocols || []).map(function(p) {
-			return [p.label || p.id, components.badge(p.available ? '可用候选' : '不可直接使用', p.available ? 'success' : 'muted'), p.reason];
+			var text = p.state === 'identity_unsupported' ? '身份线索（未支持登录）' :
+				p.state === 'entry_candidate' ? '入口候选（待确认）' :
+				p.available ? '可用候选' : '不可直接使用';
+			var kind = p.state === 'identity_unsupported' || p.state === 'entry_candidate' ? 'warning' :
+				p.available ? 'success' : 'muted';
+			return [p.label || p.id, components.badge(text, kind), p.reason];
 		});
 		var templates = (r.templates || []).map(function(t) {
 			return [t.label || t.id, components.badge(t.available ? '匹配' : '参考', t.available ? 'success' : 'muted'), t.reason];

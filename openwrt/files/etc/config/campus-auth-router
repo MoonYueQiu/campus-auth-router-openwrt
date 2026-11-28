@@ -23,6 +23,10 @@ config campus-auth-router 'main'
 	option jsonp_version '3015'
 	option jsonp_v_mode 'random'
 	option jsonp_extra ''
+	option jsonp_user_agent ''
+	option jsonp_accept_language ''
+	# 仅通用默认参数和匹配地址启用自动配置；设为 0 始终使用表单参数。
+	option jsonp_auto_profile '1'
 	# 老通道 0MKKey 必须从目标请求提取；不使用文档中的猜测值。
 	option legacy_mkkey ''
 	option legacy_params 'R1=0&R2=0&R3=0&R6=0&para=00'
@@ -65,7 +69,8 @@ config campus-auth-router 'main'
 	option login_page_url ''
 	# 可选：在线状态查询完整 URL。留空时仅 BISTU 模板默认查询 /drcom/chkstatus。
 	option status_url ''
-	# 锐捷变种：auto/classic/quickauth。
+	# 锐捷变种：auto/classic/quickauth/sam_sso/cuit_cas。
+	# sam_sso 一期只识别入口与身份页线索，不下发账号密码。cuit_cas 按成都公开报文登录，仅手动选择后提交凭据。
 	option ruijie_variant 'auto'
 	# 密码模式：auto/plain/rsa/rsa_mac/rsa_js/rsa_js_mac。
 	option ruijie_password_mode 'auto'

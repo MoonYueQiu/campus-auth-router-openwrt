@@ -4,6 +4,23 @@
 var MAX_HAR_CHARS = 10 * 1024 * 1024;
 var MAX_ENTRIES = 20000;
 
+// Path parameters such as ;jsessionid=... are session state, never shared.
+function cleanPath(pathname) {
+	var path = String(pathname || '').replace(/;[^/]*/g, '');
+	return path || '/';
+}
+
+// Exact SAM/SSO paths only. Approximate suffixes and query fragments are not
+// treated as identity entries by the importer.
+function samKind(url) {
+	var path = url.pathname.replace(/;[^/]*(\/?)$/, '$1').toLowerCase();
+	if (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1);
+	if (path === '/portal/entry/pc/authenticate') return 'entry';
+	if (path === '/sam-sso/login') return 'sam';
+	if (path === '/cas-sso/login') return 'cas';
+	return null;
+}
+
 function addParam(target, name, value) {
 	if (name == null || value == null) return;
 	var key = String(name).toLowerCase();
@@ -80,6 +97,8 @@ function protocolFor(url, params) {
 	var all = path + query;
 	if (/(?:^|\/)(?:logout|logoff|signout)(?:\/|$)/.test(path) || params.ac_logout === '1' || params.ac_logout === 'true')
 		return null;
+	if (samKind(url))
+		return ['ruijie_eportal', '锐捷 SAM / SSO（门户线索）', '中'];
 	if (/quickauth\.do/.test(path) && (params.userid || params.username) && (params.passwd || params.password)) return ['ruijie_eportal', '锐捷 QuickAuth', '高'];
 	if (/interface\.do/.test(all) && (params.method || '').toLowerCase() === 'login')
 		return ['ruijie_eportal', '锐捷 ePortal（classic）', '高'];
@@ -107,6 +126,7 @@ function makeCandidate(entry) {
 	var url;
 	try { url = new URL(request.url); } catch (_) { return null; }
 	if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+	var sam = samKind(url);
 	url.searchParams.forEach(function(value, key) { addParam(params, key, value); });
 	var match = protocolFor(url, params);
 	if (!match) return null;
@@ -127,7 +147,7 @@ function makeCandidate(entry) {
 	var patch = { protocol: protocol };
 	var passwordEncrypted = false;
 	var passwordNote;
-	var endpoint = url.origin + url.pathname;
+	var endpoint = url.origin + cleanPath(url.pathname);
 	if (protocol === 'eportal_legacy') endpoint += '?c=ACSetting&a=Login';
 	patch.auth_url = endpoint;
 	if (protocol === 'srun') {
@@ -142,24 +162,43 @@ function makeCandidate(entry) {
 	} else if (protocol === 'eportal_legacy' && params['0mkkey']) {
 		patch.legacy_mkkey = params['0mkkey'];
 	} else if (protocol === 'ruijie_eportal') {
-		patch.ruijie_variant = /quickauth\.do/.test(url.pathname.toLowerCase()) ? 'quickauth' : 'classic';
-		if (patch.ruijie_variant === 'classic' && /\/interface\.do$/i.test(url.pathname) &&
-		    String(request.method).toUpperCase() === 'POST') {
-			classicForm(post, patch, evidence);
-			if (patch.ruijie_encoding === 'double') {
-				try { account = decodeURIComponent(post.userid || account); } catch (_) { account = ''; }
-				try { password = decodeURIComponent(post.password || password); } catch (_) { password = ''; }
-			}
-			var flag = (post.passwordencrypt || '').trim().toLowerCase();
-			if (flag === 'false') {
-				patch.ruijie_password_mode = 'plain';
-				evidence.push('passwordEncrypt=false，门户使用明文密码');
+		if (sam) {
+			patch.ruijie_variant = 'sam_sso';
+			account = '';
+			password = '';
+			passwordEncrypted = false;
+			evidence.length = 0;
+			evidence.push('请求 ' + String(request.method || 'GET').toUpperCase() + ' ' + cleanPath(url.pathname));
+			if (sam === 'entry') {
+				patch.auth_url = url.origin + '/portal/entry/pc/authenticate';
+				evidence.push('固定门户入口；已去除查询串、片段和分号参数');
 			} else {
-				password = '';
-				passwordEncrypted = flag === 'true';
-				passwordNote = passwordEncrypted
-					? 'passwordEncrypt=true，抓包只能确认已加密，无法区分 RSA 方式或是否拼接 MAC。已忽略密文，请核对密码模式。'
-					: '缺少可识别的 passwordEncrypt 标记，已保留表单中的密码和密码模式。';
+				// The identity origin is a clue, never the campus authentication base.
+				delete patch.auth_url;
+				evidence.push((sam === 'sam' ? 'SAM' : 'CAS') + ' 身份页线索；独立身份域不自动作为校园认证基址');
+			}
+			evidence.push('SAM/SSO 一期不导入账号、密码、Cookie 或令牌');
+			passwordNote = 'SAM/SSO 一期仅提取门户固定入口，不导入账号、密码、Cookie 或会话参数；登录流程尚未验证。';
+		} else {
+			patch.ruijie_variant = /quickauth\.do/.test(url.pathname.toLowerCase()) ? 'quickauth' : 'classic';
+			if (patch.ruijie_variant === 'classic' && /\/interface\.do$/i.test(url.pathname) &&
+			    String(request.method).toUpperCase() === 'POST') {
+				classicForm(post, patch, evidence);
+				if (patch.ruijie_encoding === 'double') {
+					try { account = decodeURIComponent(post.userid || account); } catch (_) { account = ''; }
+					try { password = decodeURIComponent(post.password || password); } catch (_) { password = ''; }
+				}
+				var flag = (post.passwordencrypt || '').trim().toLowerCase();
+				if (flag === 'false') {
+					patch.ruijie_password_mode = 'plain';
+					evidence.push('passwordEncrypt=false，门户使用明文密码');
+				} else {
+					password = '';
+					passwordEncrypted = flag === 'true';
+					passwordNote = passwordEncrypted
+						? 'passwordEncrypt=true，抓包只能确认已加密，无法区分 RSA 方式或是否拼接 MAC。已忽略密文，请核对密码模式。'
+						: '缺少可识别的 passwordEncrypt 标记，已保留表单中的密码和密码模式。';
+				}
 			}
 		}
 	}

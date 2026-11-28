@@ -1,5 +1,5 @@
 //! LuCI 的协议参数模板库。只有管理命令读取此文件，认证进程只读普通 UCI 配置。
-use guardian::{auth, feiyoung_wispr, http};
+use guardian::{auth, feiyoung_wispr, http, sam_sso};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
@@ -78,7 +78,7 @@ fn validate(doc: &Value) -> Result<(), String> {
     }
     let protocol = doc["protocol"].as_str().unwrap_or_default();
     let fields = match protocol {
-        "eportal_jsonp" => "portal_preset login_page_url status_url wlan_user_mac wlan_user_ipv6 wlan_user_ssid jsonp_callback jsonp_js_version jsonp_version jsonp_v_mode jsonp_extra",
+        "eportal_jsonp" => "portal_preset login_page_url status_url wlan_user_mac wlan_user_ipv6 wlan_user_ssid jsonp_callback jsonp_js_version jsonp_version jsonp_v_mode jsonp_extra jsonp_user_agent jsonp_accept_language",
         "eportal_legacy" => "legacy_mkkey legacy_params",
         "srun" => "srun_ac_id srun_n srun_type srun_enc srun_os srun_name srun_info_prefix srun_double_stack srun_auto_acid srun_auto_enc",
         "ruijie_eportal" => "ruijie_variant ruijie_password_mode ruijie_encoding ruijie_quickauth_suffix",
@@ -99,10 +99,38 @@ fn validate(doc: &Value) -> Result<(), String> {
     {
         return Err("Dr.COM 老通道需要填写学校登录表单的 legacy_mkkey".into());
     }
+    if protocol == "ruijie_eportal"
+        && sam_sso::known_entry(url).is_some_and(|kind| kind.is_identity())
+    {
+        return Err(
+            "锐捷模板的 auth_url 必须是门户固定入口，独立身份域不能作为校园认证基址".into(),
+        );
+    }
+    let cuit = protocol == "ruijie_eportal" && doc["options"]["ruijie_variant"] == "cuit_cas";
+    if cuit && !guardian::cuit_cas::fixed_entry(url) {
+        return Err("成都 CAS 需要固定门户源站或入口地址".into());
+    }
+    let sam_template =
+        protocol == "ruijie_eportal" && (cuit || doc["options"]["ruijie_variant"] == "sam_sso");
+    if protocol == "ruijie_eportal" && sam_sso::known_entry(url).is_some() && !sam_template {
+        return Err("锐捷 SAM/SSO 固定入口模板须声明 ruijie_variant=sam_sso".into());
+    }
+    if sam_template && (url.contains([';', '?', '#']) || url.to_ascii_lowercase().contains("%3b")) {
+        return Err("锐捷 SAM/SSO 模板地址不能携带会话路径参数、查询串或片段".into());
+    }
     let Some(options) = obj.get("options") else {
         return Ok(());
     };
     let options = options.as_object().ok_or("options 须为对象")?;
+    if sam_template {
+        for key in options.keys() {
+            if key != "ruijie_variant" {
+                return Err(format!(
+                    "锐捷 SAM/SSO 模板仅分享固定门户地址与对应变种，不接受字段 {key}"
+                ));
+            }
+        }
+    }
     let supports_affixes = matches!(protocol, "eportal_jsonp" | "eportal_legacy" | "srun");
     for (key, value) in options {
         let allowed = key == "check_url"
@@ -127,7 +155,8 @@ fn validate(doc: &Value) -> Result<(), String> {
             "account_prefix" | "account_suffix" => guardian::config::valid_account_component(v),
             "ruijie_quickauth_suffix" => v.len() <= 64 && !v.chars().any(char::is_whitespace),
             "feiyoung_wispr_prefix" => v.len() <= 32 && !v.chars().any(char::is_whitespace),
-            "portal_preset" => matches!(v, "generic" | "bistu"),
+            "portal_preset" => matches!(v, "generic" | "manual" | "bistu"),
+            "jsonp_user_agent" | "jsonp_accept_language" => guardian::config::valid_header_value(v),
             "jsonp_callback" => {
                 !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             }
@@ -141,7 +170,9 @@ fn validate(doc: &Value) -> Result<(), String> {
             }
             "srun_n" | "srun_type" | "srun_enc" => !v.is_empty(),
             "srun_info_prefix" => !v.contains(['{', '}']),
-            "ruijie_variant" => matches!(v, "auto" | "classic" | "quickauth"),
+            "ruijie_variant" => {
+                matches!(v, "auto" | "classic" | "quickauth" | "sam_sso" | "cuit_cas")
+            }
             "ruijie_password_mode" => matches!(
                 v,
                 "auto" | "plain" | "rsa" | "rsa_mac" | "rsa_js" | "rsa_js_mac"
@@ -244,6 +275,8 @@ fn bistu_template() -> Value {
         ("account_suffix_mode", "auto"),
         ("login_page_url", ""),
         ("status_url", ""),
+        ("jsonp_user_agent", ""),
+        ("jsonp_accept_language", ""),
         ("wlan_user_ipv6", "auto"),
         ("wlan_user_mac", "auto"),
     ] {
@@ -251,7 +284,7 @@ fn bistu_template() -> Value {
     }
     json!({
         "version":2, "id":"builtin-bistu", "builtin":true,
-        "name":"北京信息科技大学", "protocol":"eportal_jsonp",
+        "name":"北京信息科技大学 · 无线校园网", "protocol":"eportal_jsonp",
         "auth_url":"https://wlan.bistu.edu.cn:802/eportal/portal/login", "options":options
     })
 }
@@ -262,7 +295,10 @@ fn list_library(docs: Vec<Value>) -> Result<Value, String> {
             .map_err(|e| format!("内置洛阳模板格式错误：{e}"))?;
     luoyang["id"] = json!("builtin-luoyang-srun");
     luoyang["builtin"] = json!(true);
-    let mut ready = vec![bistu_template(), luoyang];
+    let mut dr1003 = guardian::config::wenzhou_template().clone();
+    dr1003["id"] = json!("builtin-drcom-dr1003");
+    dr1003["builtin"] = json!(true);
+    let mut ready = vec![bistu_template(), luoyang, dr1003];
     let mut drafts = Vec::new();
     for mut stored in docs {
         let id = stored
@@ -279,6 +315,33 @@ fn list_library(docs: Vec<Value>) -> Result<Value, String> {
             && doc["auth_url"] == ""
             && (!auto_discovery(doc["protocol"].as_str().unwrap_or("")) || stored_url_invalid);
         normalize_legacy_options(&mut doc);
+        // Earlier versions accepted SAM entries with session parameters or Classic options.
+        // Project only fixed fields into the UI, keeping the stored ID for deletion.
+        let ruijie = doc["protocol"] == "ruijie_eportal";
+        let url = doc["auth_url"].as_str().unwrap_or("");
+        let known = sam_sso::clue_for_url(url);
+        if ruijie
+            && doc["options"]["ruijie_variant"] != "cuit_cas"
+            && (doc["options"]["ruijie_variant"] == "sam_sso" || known.is_some())
+        {
+            let fixed = match known {
+                Some(clue) if clue.kind == sam_sso::ClueKind::Entry => clue.url,
+                None if !url.contains([';', '?', '#'])
+                    && !url.to_ascii_lowercase().contains("%3b")
+                    && shared_url(url, "ruijie_eportal") =>
+                {
+                    url.to_owned()
+                }
+                _ => String::new(),
+            };
+            doc["options"] = json!({"ruijie_variant": "sam_sso"});
+            doc["auth_url"] = json!(fixed);
+            if doc["auth_url"] == "" {
+                doc["id"] = id;
+                drafts.push(doc);
+                continue;
+            }
+        }
         let valid = validate(&doc);
         if legacy && (missing || valid.is_err()) {
             doc["id"] = id;
@@ -450,8 +513,13 @@ mod tests {
     fn builtins_are_exportable_and_protected() {
         let library = list_library(Vec::new()).unwrap();
         let items = library["templates"].as_array().unwrap();
-        assert_eq!(items.len(), 2);
-        for (item, id) in items.iter().zip(["builtin-bistu", "builtin-luoyang-srun"]) {
+        assert_eq!(items.len(), 3);
+        for (item, (id, name)) in items.iter().zip([
+            ("builtin-bistu", "北京信息科技大学 · 无线校园网"),
+            ("builtin-luoyang-srun", "洛阳职业技术学院 · 无线校园网"),
+            ("builtin-drcom-dr1003", "温州科技职业学院 · 有线校园网"),
+        ]) {
+            assert_eq!(item["name"], name);
             let mut exported = item.clone();
             let obj = exported.as_object_mut().unwrap();
             assert_eq!(obj.remove("builtin"), Some(json!(true)));
@@ -555,6 +623,96 @@ mod tests {
         assert!(validate(&auto).is_ok());
         auto.as_object_mut().unwrap().remove("auth_url");
         assert!(validate(&auto).is_err());
+    }
+
+    #[test]
+    fn sam_templates_share_only_the_fixed_portal_entry() {
+        let entry = json!({
+            "version": 2,
+            "name": "某校 SAM 入口",
+            "protocol": "ruijie_eportal",
+            "auth_url": "http://portal.example/portal/entry/pc/authenticate",
+            "options": {"ruijie_variant": "sam_sso"}
+        });
+        assert!(validate(&entry).is_ok(), "{:?}", validate(&entry));
+
+        for options in [
+            json!({"ruijie_variant": "sam_sso", "ruijie_password_mode": "plain"}),
+            json!({"ruijie_variant": "sam_sso", "check_url": "http://portal.example/check"}),
+        ] {
+            let mut doc = entry.clone();
+            doc["options"] = options;
+            assert!(validate(&doc).is_err());
+        }
+
+        for suffix in [
+            ";jsessionid=private",
+            "%3Bsid=private",
+            "?ac_id=3",
+            "#private",
+        ] {
+            let mut doc = entry.clone();
+            doc["auth_url"] = json!(format!("{}{suffix}", entry["auth_url"].as_str().unwrap()));
+            assert!(validate(&doc).is_err());
+        }
+        let mut implicit = entry.clone();
+        implicit.as_object_mut().unwrap().remove("options");
+        assert!(validate(&implicit).is_err());
+
+        let mut identity = entry.clone();
+        identity["auth_url"] = json!("https://sso.example/sam-sso/login");
+        assert!(validate(&identity).is_err());
+        let mut cas = entry;
+        cas["auth_url"] = json!("https://sso.example/cas-sso/login");
+        assert!(validate(&cas).is_err());
+        let mut auto = cas;
+        auto["auth_url"] = json!("https://sso.example/sam-sso/login");
+        auto["options"] = json!({"ruijie_variant": "auto"});
+        assert!(validate(&auto).is_err());
+    }
+
+    #[test]
+    fn cuit_template_round_trip_retains_explicit_variant_only() {
+        let mut doc = sample(
+            "成都",
+            "ruijie_eportal",
+            json!({"ruijie_variant":"cuit_cas"}),
+        );
+        doc["auth_url"] = json!("https://school.example/portal/entry/pc/authenticate");
+        assert!(validate(&doc).is_ok());
+        doc["id"] = json!("school");
+        let ready = list_library(vec![doc.clone()]).unwrap();
+        assert_eq!(ready["templates"].as_array().unwrap().last().unwrap(), &doc);
+        doc.as_object_mut().unwrap().remove("id");
+        doc["options"]["ruijie_service"] = json!("private");
+        assert!(validate(&doc).is_err());
+    }
+
+    #[test]
+    fn stored_sam_entries_remain_manageable_without_session_data() {
+        let old = |id, url, variant| {
+            json!({"id":id,"version":2,"name":"学校","protocol":"ruijie_eportal",
+            "auth_url":url,"options":{"ruijie_variant":variant}})
+        };
+        let reply = list_library(vec![
+            old(
+                "entry",
+                "https://school.example/portal/entry/pc/authenticate;jsessionid=private",
+                "auto",
+            ),
+            old(
+                "custom",
+                "https://school.example/custom;jsessionid=private",
+                "sam_sso",
+            ),
+        ])
+        .unwrap();
+        assert!(!reply.to_string().contains("private"));
+        let ready = reply["templates"].as_array().unwrap().last().unwrap();
+        assert_eq!(ready["id"], "entry");
+        assert_eq!(ready["options"]["ruijie_variant"], "sam_sso");
+        assert_eq!(reply["drafts"][0]["id"], "custom");
+        assert_eq!(reply["drafts"][0]["auth_url"], "");
     }
 
     #[test]

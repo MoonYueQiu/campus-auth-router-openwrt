@@ -1,0 +1,24 @@
+{
+  "version": 2,
+  "name": "温州科技职业学院 · 有线校园网",
+  "protocol": "eportal_jsonp",
+  "auth_url": "http://10.255.1.1:801/eportal/portal/login",
+  "options": {
+    "portal_preset": "generic",
+    "login_page_url": "http://10.255.1.1/",
+    "status_url": "",
+    "account_prefix_mode": "custom",
+    "account_prefix": ",0,",
+    "account_suffix_mode": "none",
+    "wlan_user_mac": "000000000000",
+    "wlan_user_ipv6": "",
+    "wlan_user_ssid": "",
+    "jsonp_callback": "dr1003",
+    "jsonp_js_version": "4.2.1",
+    "jsonp_v_mode": "fixed",
+    "jsonp_version": "4122",
+    "jsonp_extra": "wlan_ac_ip=&wlan_ac_name=&authex_enable=2&business_type=0",
+    "jsonp_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 Edg/147.0.0.0",
+    "jsonp_accept_language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6,en-IE;q=0.5"
+  }
+}

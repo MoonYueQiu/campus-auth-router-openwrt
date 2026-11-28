@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use guardian::auth::{self, AuthOutcome};
+use guardian::auth::AuthOutcome;
 use guardian::config::Config;
 use guardian::guardian::{Guardian, STATUS_FILE};
 use guardian::netcheck::{self, NetStatus};
@@ -103,7 +103,8 @@ fn cmd_auth(args: &Args) -> u8 {
         Err(code) => return code,
     };
 
-    let outcome = auth::authenticate(&cfg);
+    let (outcome, _) =
+        guardian::session::Session::default().checked_login(&cfg, None, Duration::from_secs(8));
 
     if args.json {
         println!("{}", outcome.to_json());

@@ -51,6 +51,38 @@ const quickauth = har.parseText(makeHar([entry('http://ruijie.example/eportal/qu
 assert.equal(quickauth.protocol, 'ruijie_eportal');
 assert.equal(quickauth.patch.ruijie_variant, 'quickauth');
 
+const samEntry = har.parseText(makeHar([entry(
+    'https://portal.example/portal/entry/pc/authenticate;jsessionid=session-secret?flowSessionId=session-secret&ticket=secret',
+    { userid: 'student', password: 'plain', ticket: 'secret' }
+)]))[0];
+assert.equal(samEntry.protocol, 'ruijie_eportal');
+assert.equal(samEntry.patch.ruijie_variant, 'sam_sso');
+assert.equal(samEntry.patch.auth_url, 'https://portal.example/portal/entry/pc/authenticate');
+assert.equal(samEntry.endpoint, 'https://portal.example/portal/entry/pc/authenticate');
+assert.equal(samEntry.account, '');
+assert.equal(samEntry.password, '');
+assert.equal(samEntry.confidence, '中');
+assert.equal(JSON.stringify(samEntry).includes('session-secret'), false);
+assert.equal(JSON.stringify(samEntry).includes('ticket'), false);
+assert.equal(Object.hasOwn(samEntry.patch, 'ruijie_password_mode'), false);
+
+const samIdentity = har.parseText(makeHar([entry(
+    'https://sso.example/sam-sso/login?ticket=secret',
+    { username: 'student', password: 'plain', ticket: 'secret' }
+)]))[0];
+assert.equal(samIdentity.patch.ruijie_variant, 'sam_sso');
+assert.equal(Object.hasOwn(samIdentity.patch, 'auth_url'), false, '独立身份域不能成为校园认证基址');
+assert.equal(samIdentity.account, '');
+assert.equal(samIdentity.password, '');
+assert.equal(JSON.stringify(samIdentity).includes('secret'), false);
+assert.match(samIdentity.passwordNote, /不导入账号、密码、Cookie/);
+assert.notEqual(samIdentity.confidence, '高');
+assert.equal(har.parseText(makeHar([entry('https://sso.example/cas-sso/login', {})])).length, 1);
+assert.equal(har.parseText(makeHar([entry('https://portal.example/sam-sso/login;sid=x/extra', {})])).length, 0);
+assert.equal(har.parseText(makeHar([entry('https://portal.example/sam-sso/login/extra', {})])).length, 0);
+assert.equal(har.parseText(makeHar([entry('https://portal.example/portal/entry/pc/authenticate/v2', {})])).length, 0);
+assert.equal(har.parseText(makeHar([entry('https://portal.example/portal?next=/sam-sso/login', {next:'/sam-sso/login'})])).length, 0);
+
 const logout = har.parseText(makeHar([entry('https://portal.example/eportal/portal/logout?user_account=student&user_password=secret&ac_logout=1', {
     user_account: 'student', user_password: 'secret', ac_logout: '1'
 })]));
@@ -153,5 +185,12 @@ assert.equal(quickauth.password, 'plain');
     currentMode = 'rsa_mac';
     page.applyCandidate(encrypted);
     assert.equal(notices.length, 1);
-    console.log('HAR 表单草稿、密码确认和服务独立导入通过');
+    page.accountInput.value = '';
+    page.applyCandidate(samIdentity);
+    const samDraft = drafts[drafts.length - 1];
+    assert.equal(samDraft.ruijie_variant, 'sam_sso');
+    assert.equal(Object.hasOwn(samDraft, 'auth_url'), false);
+    assert.equal(Object.hasOwn(samDraft, 'student_id'), false);
+    assert.equal(Object.hasOwn(samDraft, 'password'), false);
+    console.log('HAR 表单草稿、密码确认、服务独立导入及 SAM 去敏通过');
 })().catch(err => { console.error(err); process.exitCode = 1; });

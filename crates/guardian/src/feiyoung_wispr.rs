@@ -286,7 +286,12 @@ fn authenticate_with_binding(cfg: &Config, binding: http::Binding) -> AuthOutcom
     }
     let first_is_wispr = first.status == 200 && looks_wispr(&first.body);
     if redirect.is_empty() && cfg.auth_url.trim().is_empty() {
-        if first.status == 200 && !first_is_wispr {
+        if !first_is_wispr
+            && matches!(
+                crate::netcheck::classify(&cfg.check_url, &first, false),
+                crate::netcheck::NetStatus::Connected
+            )
+        {
             return AuthOutcome::AlreadyOnline;
         }
         if !first_is_wispr {
@@ -374,10 +379,23 @@ fn authenticate_with_binding(cfg: &Config, binding: http::Binding) -> AuthOutcom
     }
     let reply = xml_value(&response.body, "ReplyMessage").unwrap_or_default();
     let response_code = xml_value(&response.body, "ResponseCode").unwrap_or_default();
-    if reply.contains("50") || reply.contains("认证成功") || response_code == "50" {
+    let accepted = if response_code.is_empty() {
+        reply
+            .split([':', '：'])
+            .next()
+            .is_some_and(|code| code.trim() == "50")
+            || reply.trim() == "认证成功"
+    } else {
+        response_code == "50"
+    };
+    if accepted {
         match client.request(&cfg.check_url, None) {
             Ok(check)
-                if check.status == 204 || (check.status == 200 && !looks_wispr(&check.body)) =>
+                if !looks_wispr(&check.body)
+                    && matches!(
+                        crate::netcheck::classify(&cfg.check_url, &check, false),
+                        crate::netcheck::NetStatus::Connected
+                    ) =>
             {
                 AuthOutcome::Success
             }

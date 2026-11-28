@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 
 use crate::auth::AuthOutcome;
 use crate::config::Config;
-use crate::netcheck::{self, NetStatus};
+use crate::netcheck::NetStatus;
 use crate::{log_error, log_info, log_warn};
 
 /// 状态文件所在目录。`/var/run` 是 tmpfs，重启即清空，正合适。
@@ -68,8 +68,6 @@ struct Snapshot {
     last_net_ts: Option<u64>,
     consecutive_failures: u32,
     next_check_secs: u64,
-    /// 从 captive portal 重定向里提取的 AC 参数，供后续手动认证复用。
-    last_ac_params: Option<(String, String, String)>,
 }
 
 struct Inner {
@@ -191,6 +189,7 @@ impl Inner {
             "version": env!("CARGO_PKG_VERSION"),
             "protocol": cfg.protocol,
             "ruijie_variant": cfg.ruijie_variant,
+            "ruijie_sam_recognition": cfg.ruijie_sam_recognition(),
             "portal_preset": cfg.portal_preset,
             "state": state.as_str(),
             "enabled": service_running,
@@ -428,6 +427,7 @@ fn run_loop(inner: Arc<Inner>) {
     // 以 500ms 粒度轮询旗标，避免长 sleep 期间无法响应退出 / 手动触发
     let mut next_check = Instant::now();
     let mut failures: u32 = 0;
+    let mut dns_grace = true;
     let mut has_keepalive = inner.cfg().protocol == "feiyoung_hbct";
 
     while !inner.shutdown.load(Ordering::SeqCst) {
@@ -436,6 +436,10 @@ fn run_loop(inner: Arc<Inner>) {
             if let Err(e) = reload_from_disk(&inner) {
                 log_error!("重载配置失败: {e}");
             }
+            failures = 0;
+            *inner.session.lock().unwrap_or_else(|e| e.into_inner()) =
+                crate::session::Session::default();
+            dns_grace = true;
             has_keepalive = inner.cfg().protocol == "feiyoung_hbct";
             next_check = Instant::now(); // 配置可能改了检测地址，立刻复检
         }
@@ -445,15 +449,14 @@ fn run_loop(inner: Arc<Inner>) {
             // rpcd reserves one slot per daemon. Capture its ID before network I/O.
             let request_id = std::fs::read_to_string(&slot).ok();
             log_info!("收到手动认证请求");
-            // 用上次 captive portal 缓存的 AC 参数，避免网络已通时缺少 wlan_ac_ip 导致失败
-            let cached_ac = inner.snapshot().last_ac_params.clone();
-            let ac_ref = cached_ac
-                .as_ref()
-                .map(|(ip, name, p)| (ip.as_str(), name.as_str(), p.as_str()));
             inner.refresh_wan_ip(&inner.cfg());
-            let outcome = do_auth(&inner, ac_ref);
-            failures = if outcome.is_ok() { 0 } else { failures + 1 };
-            let interval = inner.cfg().check_interval;
+            let outcome = do_auth(&inner, None);
+            failures = if outcome.is_ok() {
+                0
+            } else {
+                failures.saturating_add(1)
+            };
+            let interval = backoff_delay(&inner.cfg(), failures);
             {
                 let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(id) = &request_id {
@@ -464,6 +467,11 @@ fn run_loop(inner: Arc<Inner>) {
                 s.next_check_secs = interval.as_secs();
             }
             next_check = Instant::now() + interval;
+            if !inner.running.load(Ordering::SeqCst) {
+                *inner.session.lock().unwrap_or_else(|e| e.into_inner()) =
+                    crate::session::Session::default();
+                inner.set_state(GuardianState::Stopped);
+            }
             inner.write_status(next_check);
             if request_id.is_some() {
                 let _ = std::fs::remove_file(&slot);
@@ -539,65 +547,37 @@ fn run_loop(inner: Arc<Inner>) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .check(&cfg, CHECK_TIMEOUT);
+            {
+                let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                s.net = Some(status.clone());
+                s.last_net_ts = Some(now_secs());
+            }
+            if status != NetStatus::DnsPending {
+                dns_grace = true;
+            }
             let backoff;
             match &status {
                 NetStatus::Connected => {
                     failures = 0;
                     backoff = cfg.check_interval;
                 }
-                NetStatus::DnsPending => {
+                NetStatus::DnsPending if dns_grace => {
+                    dns_grace = false;
                     // 认证刚生效时 DNS 可能还没推下来，短延迟快速复检，不计失败
                     log_info!("DNS 暂未就绪，5s 后复检");
                     backoff = Duration::from_secs(5);
                 }
-                NetStatus::CaptivePortal { redirect } => {
-                    log_warn!(
-                        "检测到 captive portal: {}",
-                        crate::web::public_url(redirect)
-                    );
-                    let (ac_ip, ac_name, portal_ip) = netcheck::extract_ac_params(redirect);
-                    log_info!("AC 参数: ip={ac_ip} name={ac_name} user_ip={portal_ip}");
-                    // 缓存 AC 参数，供后续手动认证复用（网络已通时拿不到 captive portal）
-                    {
-                        let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                        s.last_ac_params =
-                            Some((ac_ip.clone(), ac_name.clone(), portal_ip.clone()));
-                    }
-                    failures = run_retry_burst(
-                        &inner,
-                        Some((ac_ip.as_str(), ac_name.as_str(), portal_ip.as_str())),
-                        failures,
-                    );
-                    backoff = backoff_delay(&cfg, failures);
-                }
-                NetStatus::Disconnected { reason } => {
-                    log_warn!("网络不可达: {reason}");
-                    if cfg.protocol == "feiyoung_hbct" {
-                        failures = run_retry_burst(&inner, None, failures);
-                    } else {
-                        failures += 1;
-                    }
+                NetStatus::CaptivePortal { .. }
+                | NetStatus::Disconnected { .. }
+                | NetStatus::DnsPending => {
+                    log_warn!("校园出口未联网，尝试认证");
+                    failures = run_retry_burst(&inner, Some(&status), failures);
                     backoff = backoff_delay(&cfg, failures);
                 }
             }
 
             {
                 let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                // 飞Young认证已做外网复核，不把认证前的拦截快照保留到86400秒后。
-                s.net = Some(
-                    if cfg.protocol == "feiyoung_hbct"
-                        && failures == 0
-                        && matches!(
-                            status,
-                            NetStatus::CaptivePortal { .. } | NetStatus::Disconnected { .. }
-                        )
-                    {
-                        NetStatus::Connected
-                    } else {
-                        status
-                    },
-                );
-                s.last_net_ts = Some(now_secs());
                 s.consecutive_failures = failures;
                 s.next_check_secs = backoff.as_secs();
             }
@@ -608,6 +588,7 @@ fn run_loop(inner: Arc<Inner>) {
         sleep_interruptible(&inner, Duration::from_millis(500));
     }
 
+    inner.running.store(false, Ordering::SeqCst);
     inner.set_state(GuardianState::Stopped);
     *inner.session.lock().unwrap_or_else(|e| e.into_inner()) = crate::session::Session::default();
     inner.write_status(Instant::now());
@@ -670,16 +651,41 @@ fn apply_auth_outcome(s: &mut Snapshot, outcome: AuthOutcome) {
 /// 否则每次门户认证失败都会把指数退避重置到同一个间隔。
 fn run_retry_burst(
     inner: &Arc<Inner>,
-    ac: Option<(&str, &str, &str)>,
+    observed: Option<&NetStatus>,
     previous_failures: u32,
 ) -> u32 {
     let cfg = inner.cfg();
     let mut last_outcome = None;
     for attempt in 1..=cfg.max_retries {
-        if !inner.running.load(Ordering::SeqCst) || inner.shutdown.load(Ordering::SeqCst) {
+        if !inner.running.load(Ordering::SeqCst)
+            || inner.shutdown.load(Ordering::SeqCst)
+            || inner.reload.load(Ordering::SeqCst)
+            || inner.manual_kick.load(Ordering::SeqCst)
+        {
+            return previous_failures;
+        }
+        // A previous submission can take effect during retry_interval. Probe before
+        // sending it again, and use the controller from the latest redirect.
+        let probe = (attempt > 1).then(|| {
+            inner
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check(&cfg, CHECK_TIMEOUT)
+        });
+        if probe == Some(NetStatus::Connected) {
+            let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            s.net = probe;
+            s.last_net_ts = Some(now_secs());
+            // The link recovered independently. Keep any explicit portal rejection in history.
+            if let Some(rejected @ AuthOutcome::Failed { .. }) = last_outcome {
+                apply_auth_outcome(&mut s, rejected);
+            } else {
+                apply_auth_outcome(&mut s, AuthOutcome::AlreadyOnline);
+            }
             return 0;
         }
-        let outcome = do_auth(inner, ac);
+        let outcome = do_auth(inner, probe.as_ref().or(observed));
         if outcome.is_ok() {
             let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
             apply_auth_outcome(&mut s, outcome);
@@ -699,20 +705,18 @@ fn run_retry_burst(
     previous_failures.saturating_add(1)
 }
 
-fn do_auth(inner: &Arc<Inner>, ac: Option<(&str, &str, &str)>) -> AuthOutcome {
-    let cfg = inner.cfg();
+fn do_auth(inner: &Arc<Inner>, observed: Option<&NetStatus>) -> AuthOutcome {
     inner.set_state(GuardianState::Authenticating);
-    let outcome = inner
+    let (outcome, net) = inner
         .session
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .authenticate(&cfg, ac);
-    if cfg.protocol == "feiyoung_hbct" && outcome.is_ok() {
+        .checked_login(&inner.cfg(), observed, CHECK_TIMEOUT);
+    if let Some(net) = net {
         let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-        s.net = Some(NetStatus::Connected);
+        s.net = Some(net);
         s.last_net_ts = Some(now_secs());
     }
-
     inner.set_state(GuardianState::Monitoring);
     match &outcome {
         AuthOutcome::Success => log_info!("认证成功"),
@@ -842,6 +846,15 @@ mod tests {
 
     #[test]
     fn portal_rejection_uses_normal_retry_and_failure_reporting() {
+        check_rejected_retry(false);
+    }
+
+    #[test]
+    fn recovered_link_prevents_a_second_submission_and_preserves_rejection() {
+        check_rejected_retry(true);
+    }
+
+    fn check_rejected_retry(recovers: bool) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -853,6 +866,7 @@ mod tests {
             let done = Arc::clone(&done);
             let logins = Arc::clone(&logins);
             std::thread::spawn(move || {
+                let mut released = false;
                 while !done.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
@@ -875,9 +889,19 @@ mod tests {
                             }
                             let path = String::from_utf8_lossy(&request);
                             if path.starts_with("GET /eportal/portal/login?") {
+                                assert!(!released, "出口已恢复却再次提交认证");
                                 logins.fetch_add(1, Ordering::SeqCst);
                             }
-                            let body = "dr1005({\"result\":0,\"msg\":\"请输入短信验证码\"})";
+                            let body = if path.starts_with("GET /check ") {
+                                released = recovers && logins.load(Ordering::SeqCst) > 0;
+                                if released {
+                                    "online"
+                                } else {
+                                    "<form action='/eportal'>"
+                                }
+                            } else {
+                                "dr1005({\"result\":0,\"msg\":\"请输入短信验证码\"})"
+                            };
                             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -890,6 +914,7 @@ mod tests {
         };
         let cfg = Config {
             auth_url: format!("http://127.0.0.1:{port}/eportal/portal/login"),
+            check_url: format!("http://127.0.0.1:{port}/check"),
             fixed_ip: Some("198.18.0.1".into()),
             student_id: "student".into(),
             password: "secret".into(),
@@ -901,8 +926,11 @@ mod tests {
         let failures = run_retry_burst(&inner, None, 0);
         done.store(true, Ordering::SeqCst);
         worker.join().unwrap();
-        assert_eq!(failures, 1);
-        assert!(logins.load(Ordering::SeqCst) >= 2);
+        assert_eq!(failures, u32::from(!recovers));
+        assert!(logins.load(Ordering::SeqCst) >= if recovers { 1 } else { 2 });
+        if recovers {
+            assert_eq!(inner.snapshot().net, Some(NetStatus::Connected));
+        }
         assert_eq!(inner.status_json()["last_auth"]["kind"], "failed");
     }
 

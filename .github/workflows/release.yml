@@ -22,6 +22,11 @@ jobs:
         run: |
           for script in scripts/tests/*.js; do node "$script" || exit 1; done
           python3 scripts/tests/test-service-control.py
+      - name: Test CLI login against local portals
+        run: |
+          cargo +1.88.0 build --locked
+          python3 scripts/tests/test-drcom-dr1003.py
+          python3 scripts/tests/test-cuit-cas.py
       - name: Check dependency notices
         run: python3 scripts/third-party-notices.py --check
 

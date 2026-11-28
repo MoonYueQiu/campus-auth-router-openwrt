@@ -23,26 +23,75 @@ pub enum NetStatus {
 
 /// 从 captive portal 重定向 URL 提取 AC 参数（wlanacip / wlanacname / wlanuserip）。
 pub fn extract_ac_params(redirect: &str) -> (String, String, String) {
-    let get = |key: &str| -> String {
-        redirect
-            .split('?')
-            .nth(1)
-            .unwrap_or("")
-            .split('&')
-            .find_map(|kv| {
-                let (k, v) = kv.split_once('=')?;
-                (k.eq_ignore_ascii_case(key)).then(|| v.to_string())
-            })
-            .unwrap_or_default()
-    };
-    (get("wlanacip"), get("wlanacname"), get("wlanuserip"))
+    let mut fields = (String::new(), String::new(), String::new());
+    if let Some((_, query)) = redirect.split_once('?') {
+        for (key, value) in
+            url::form_urlencoded::parse(query.split('#').next().unwrap_or("").as_bytes())
+        {
+            let field = match key.to_ascii_lowercase().as_str() {
+                "wlanacip" | "wlan_ac_ip" => &mut fields.0,
+                "wlanacname" | "wlan_ac_name" => &mut fields.1,
+                "wlanuserip" | "wlan_user_ip" => &mut fields.2,
+                _ => continue,
+            };
+            if field.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control) {
+                *field = value.into_owned();
+            }
+        }
+    }
+    fields
 }
 
-/// 响应体里是否带门户特征。有些学校不重定向，直接 200 返回一个登录页，
-/// 此时没有 Location 可看，只能靠正文认出来。
 fn looks_like_portal(body: &str) -> bool {
-    const MARKERS: [&str; 4] = ["wlanuserip=", "srun_portal", "eportal", "ac_id="];
-    MARKERS.iter().any(|m| body.contains(m))
+    let lower = body.to_ascii_lowercase();
+    [
+        "wlanuserip=",
+        "wlan_user_ip=",
+        "srun_portal",
+        "eportal",
+        "ac_id=",
+        "wispaccessgatewayparam",
+        "page_auth.jsp",
+        "/sam-sso/",
+        "/cas-sso/",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+        || lower.contains("<form") && lower.contains("password")
+}
+
+// Known OS probes have a defined response. Schools can also supply their own
+// check page, for which ordinary 2xx responses retain their configured meaning.
+pub(crate) fn classify(url: &str, resp: &http::Response, strict: bool) -> NetStatus {
+    if resp.status == 511 || (300..400).contains(&resp.status) && resp.header("location").is_some()
+    {
+        return NetStatus::CaptivePortal {
+            redirect: resp.header("location").unwrap_or_default().into(),
+        };
+    }
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let expected = if strict {
+        crate::cuit_cas::online(resp)
+    } else if path.ends_with("/connecttest.txt") {
+        resp.status == 200 && resp.body.trim() == "Microsoft Connect Test"
+    } else if path.ends_with("/generate_204") || path.ends_with("/gen_204") {
+        resp.status == 204
+    } else {
+        (200..300).contains(&resp.status)
+    };
+    if resp.status == 200 && (!expected || looks_like_portal(&resp.body)) {
+        return NetStatus::CaptivePortal {
+            redirect: crate::discover::find_url_in_body(&crate::web::html_unescape(&resp.body))
+                .unwrap_or_default(),
+        };
+    }
+    if expected {
+        NetStatus::Connected
+    } else {
+        NetStatus::Disconnected {
+            reason: format!("连通性检测返回 HTTP {}", resp.status),
+        }
+    }
 }
 
 /// 检测网络状态。
@@ -50,26 +99,17 @@ fn looks_like_portal(body: &str) -> bool {
 /// 语义与上游一致：**DNS 失败单独成一类**（`DnsPending`），因为刚认证成功、
 /// DHCP 还没推 DNS 的时候它会出现，把它当断网会导致立刻重复认证。
 pub fn check(url: &str, timeout: Duration) -> NetStatus {
+    check_portal(url, timeout, false)
+}
+
+pub(crate) fn check_portal(url: &str, timeout: Duration, strict: bool) -> NetStatus {
     match http::get(url, timeout) {
-        Ok(resp)
-            if resp.status == 511
-                || (300..400).contains(&resp.status) && resp.header("location").is_some() =>
-        {
-            NetStatus::CaptivePortal {
-                redirect: resp.header("location").unwrap_or_default().into(),
-            }
-        }
-        Ok(resp) if resp.status == 200 && looks_like_portal(&resp.body) => {
-            NetStatus::CaptivePortal {
-                redirect: String::new(),
-            }
-        }
-        Ok(resp) if (200..300).contains(&resp.status) => NetStatus::Connected,
-        Ok(resp) => NetStatus::Disconnected {
-            reason: format!("连通性检测返回 HTTP {}", resp.status),
-        },
+        Ok(resp) => classify(url, &resp, strict),
         Err(Error::Dns(e)) => {
-            log_warn!("DNS 解析 {url} 失败: {e}（可能认证刚生效，DNS 暂未就绪）");
+            log_warn!(
+                "DNS 解析 {} 失败: {e}（可能认证刚生效，DNS 暂未就绪）",
+                crate::web::public_url(url)
+            );
             NetStatus::DnsPending
         }
         Err(e) => NetStatus::Disconnected {
@@ -122,6 +162,31 @@ mod tests {
     fn extract_ac_params_no_query() {
         let (ip, name, user) = extract_ac_params("http://x/a.htm");
         assert_eq!((ip.as_str(), name.as_str(), user.as_str()), ("", "", ""));
+    }
+
+    #[test]
+    fn known_probes_require_the_expected_content() {
+        let mut resp = http::Response {
+            status: 200,
+            body: "<html>请登录</html>".into(),
+            headers: vec![],
+        };
+        for url in ["http://probe/generate_204", "http://probe/connecttest.txt"] {
+            assert!(matches!(
+                classify(url, &resp, false),
+                NetStatus::CaptivePortal { .. }
+            ));
+        }
+        resp.body = "Microsoft Connect Test".into();
+        assert_eq!(
+            classify("http://probe/connecttest.txt", &resp, false),
+            NetStatus::Connected
+        );
+        resp.body = "<FORM><INPUT TYPE=PASSWORD></FORM>".into();
+        assert!(matches!(
+            classify("http://custom/check", &resp, false),
+            NetStatus::CaptivePortal { .. }
+        ));
     }
 
     #[test]

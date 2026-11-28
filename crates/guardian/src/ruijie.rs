@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::auth::{urlencode, AuthOutcome};
 use crate::config::Config;
 use crate::http::{self, HttpOptions, Response};
+use crate::sam_sso::{self, Clue};
 use crate::{log_info, log_warn};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -24,13 +25,14 @@ struct Portal {
     mac: String,
 }
 
-struct Session {
-    cookies: Vec<(String, String)>,
+pub(crate) struct Session {
+    /// (origin, name, value)。Cookie 只发回设置它的源站，跨源跟随不带凭据。
+    cookies: Vec<(String, String, String)>,
     options: HttpOptions,
 }
 
 impl Session {
-    fn new(options: HttpOptions) -> Self {
+    pub(crate) fn new(options: HttpOptions) -> Self {
         Self {
             cookies: Vec::new(),
             options,
@@ -38,52 +40,56 @@ impl Session {
     }
 
     fn get(&mut self, url: &str) -> Result<Response, http::Error> {
-        self.request(url, None, None)
+        self.request(url, None, &[])
     }
 
     fn post(&mut self, url: &str, body: &str, referer: &str) -> Result<Response, http::Error> {
-        self.request(url, Some(body), Some(referer))
+        self.request(url, Some(body), &[("Referer", referer)])
     }
 
-    fn request(
+    pub(crate) fn request(
         &mut self,
         url: &str,
         body: Option<&str>,
-        referer: Option<&str>,
+        extra: &[(&str, &str)],
     ) -> Result<Response, http::Error> {
-        let cookie = self.cookie_header();
-        let mut headers: Vec<(&str, &str)> = Vec::new();
+        let origin =
+            crate::web::origin(url).ok_or_else(|| http::Error::BadUrl("门户地址无效".into()))?;
+        let cookie = self.cookie_header(&origin);
+        let mut headers = extra.to_vec();
         if let Some(cookie) = cookie.as_deref() {
             headers.push(("Cookie", cookie));
-        }
-        if let Some(referer) = referer {
-            headers.push(("Referer", referer));
         }
         let response = if let Some(body) = body {
             http::post_form_with(url, body, &headers, READ_TIMEOUT, &self.options)
         } else {
-            http::get_with(url, CONNECT_TIMEOUT, &self.options)
+            http::get_with_headers(url, CONNECT_TIMEOUT, &headers, &self.options)
         };
         if let Ok(response) = &response {
-            self.store_cookies(&response.headers);
+            self.store_cookies(&origin, &response.headers);
         }
         response
     }
 
-    fn cookie_header(&self) -> Option<String> {
-        if self.cookies.is_empty() {
+    fn cookie_header(&self, origin: &str) -> Option<String> {
+        let matching: Vec<_> = self
+            .cookies
+            .iter()
+            .filter(|(cookie_origin, _, _)| cookie_origin.eq_ignore_ascii_case(origin))
+            .collect();
+        if matching.is_empty() {
             return None;
         }
         Some(
-            self.cookies
+            matching
                 .iter()
-                .map(|(name, value)| format!("{name}={value}"))
+                .map(|(_, name, value)| format!("{name}={value}"))
                 .collect::<Vec<_>>()
                 .join("; "),
         )
     }
 
-    fn store_cookies(&mut self, headers: &[(String, String)]) {
+    fn store_cookies(&mut self, origin: &str, headers: &[(String, String)]) {
         for (name, value) in headers {
             if !name.eq_ignore_ascii_case("set-cookie") {
                 continue;
@@ -99,24 +105,43 @@ impl Session {
             if key.is_empty() || key.len() > 64 || value.len() > 4096 {
                 continue;
             }
-            self.cookies.retain(|(existing, _)| existing != key);
+            self.cookies.retain(|(existing_origin, existing, _)| {
+                !(existing_origin.eq_ignore_ascii_case(origin) && existing == key)
+            });
             if !value.is_empty() && self.cookies.len() < 16 {
-                self.cookies.push((key.to_string(), value.to_string()));
+                self.cookies
+                    .push((origin.to_string(), key.to_string(), value.to_string()));
             }
         }
     }
 }
 
-/// 登录一次。按 `ruijie_variant` 分派 classic / quickauth。
+/// 登录一次。按 `ruijie_variant` 分派 classic / quickauth / sam_sso。
 pub fn authenticate(cfg: &Config) -> AuthOutcome {
-    let variant = cfg.ruijie_variant.as_str();
-    let quickauth = variant == "quickauth"
-        || (variant == "auto" && cfg.auth_url.to_ascii_lowercase().contains("quickauth.do"));
-    if quickauth {
+    if cfg.ruijie_variant == "cuit_cas" {
+        return crate::cuit_cas::authenticate(cfg);
+    }
+    if cfg.ruijie_sam_recognition() {
+        return sam_sso::authenticate(cfg);
+    }
+    if quickauth_mode(cfg) {
         quickauth_authenticate(cfg)
     } else {
         classic_authenticate(cfg)
     }
+}
+
+fn quickauth_mode(cfg: &Config) -> bool {
+    cfg.ruijie_variant == "quickauth"
+        || (cfg.ruijie_variant == "auto"
+            && http::parse_url(&cfg.auth_url).is_some_and(|(_, _, _, path)| {
+                path.split('?')
+                    .next()
+                    .unwrap_or("")
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|segment| segment.eq_ignore_ascii_case("quickauth.do"))
+            }))
 }
 
 /// 经典 `InterFace.do`。`ruijie_password_mode` 支持：
@@ -124,8 +149,10 @@ pub fn authenticate(cfg: &Config) -> AuthOutcome {
 fn classic_authenticate(cfg: &Config) -> AuthOutcome {
     let mut session = Session::new(cfg.http_options());
     let portal = match discover_portal(cfg, &mut session) {
-        Ok(Some(portal)) => portal,
-        Ok(None) => return AuthOutcome::AlreadyOnline,
+        Ok(PortalLookup::Portal(portal)) => portal,
+        Ok(PortalLookup::Online) => return AuthOutcome::AlreadyOnline,
+        Ok(PortalLookup::Sam(clue)) => return sam_sso::stopped_before_classic(&clue),
+        Ok(PortalLookup::LegacySso) => return sam_sso::legacy_stopped_before_classic(),
         Err(msg) => return AuthOutcome::NetworkError { msg },
     };
 
@@ -144,22 +171,23 @@ fn classic_authenticate(cfg: &Config) -> AuthOutcome {
     // 访问 index.jsp，尽量建立 Cookie 会话；失败不阻断后续 pageInfo/login。
     match session.get(&portal.index_url) {
         Ok(response) => {
-            let body = response.body.to_ascii_lowercase();
-            if body.contains("login_sso")
-                || body.contains("lyuapserver")
-                || body.contains("oauth2.0")
-            {
-                return AuthOutcome::Failed {
-                    msg: "锐捷门户走统一身份/SSO，本版仅支持经典 InterFace.do".into(),
-                };
+            // 页面或它的重定向/iframe 指向 SAM/SSO 时，必须在取公钥和登录前停止。
+            if let Some(clue) = sam_sso::inspect_page(
+                &portal.index_url,
+                response.header("location"),
+                &response.body,
+            ) {
+                return sam_sso::stopped_before_classic(&clue);
             }
-            if response.header("location").is_some_and(|location| {
-                let lower = location.to_ascii_lowercase();
-                lower.contains("login_sso") || lower.contains("lyuapserver")
-            }) {
-                return AuthOutcome::Failed {
-                    msg: "锐捷门户跳转到统一身份/SSO，本版仅支持经典 InterFace.do".into(),
-                };
+            let body = response.body.to_ascii_lowercase();
+            if sam_sso::legacy_sso_marker(&body) {
+                return sam_sso::legacy_stopped_before_classic();
+            }
+            if response
+                .header("location")
+                .is_some_and(sam_sso::legacy_sso_marker)
+            {
+                return sam_sso::legacy_stopped_before_classic();
             }
         }
         Err(error) => log_warn!("锐捷 index.jsp 访问失败（继续尝试登录）：{error}"),
@@ -269,7 +297,7 @@ fn discover_quickauth(cfg: &Config) -> Result<Option<QuickAuthPortal>, String> {
 
     let response = http::get_with(&cfg.check_url, CONNECT_TIMEOUT, &cfg.http_options())
         .map_err(|error| format!("QuickAuth 触发门户失败：{error}"))?;
-    if response.status == 204 {
+    if crate::cuit_cas::online(&response) {
         return Ok(None);
     }
     let portal_url = response
@@ -335,7 +363,7 @@ fn find_quickauth_url(body: &str) -> Option<String> {
 }
 
 fn interpret_quickauth(body: &str) -> AuthOutcome {
-    let value = parse_json(body);
+    let value = crate::auth::json_object(body);
     let message = value
         .as_ref()
         .and_then(|value| value.get("message").or_else(|| value.get("msg")))
@@ -344,15 +372,9 @@ fn interpret_quickauth(body: &str) -> AuthOutcome {
         .to_string();
     let lower = message.to_ascii_lowercase();
 
-    if message.contains("认证成功")
-        || value.as_ref().is_some_and(|value| {
-            value
-                .get("result")
-                .and_then(Value::as_str)
-                .is_some_and(|result| {
-                    matches!(result.to_ascii_lowercase().as_str(), "success" | "ok" | "1")
-                })
-        })
+    let result = value.as_ref().and_then(|v| v.get("result"));
+    if result.is_some_and(success_result)
+        || result.is_none() && message.trim().trim_end_matches(['。', '！', '!']) == "认证成功"
     {
         return AuthOutcome::Success;
     }
@@ -385,32 +407,52 @@ fn interpret_quickauth(body: &str) -> AuthOutcome {
 /// Read candidates from the saved Classic portal without submitting a login.
 pub fn read_services(cfg: &Config) -> Value {
     use serde_json::json;
-    if cfg.protocol != "ruijie_eportal"
-        || cfg.ruijie_variant == "quickauth"
-        || (cfg.ruijie_variant == "auto"
-            && cfg.auth_url.to_ascii_lowercase().contains("quickauth.do"))
-    {
+    if cfg.protocol != "ruijie_eportal" || quickauth_mode(cfg) || cfg.ruijie_variant == "cuit_cas" {
         return json!({"state":"not_classic"});
     }
+    if cfg.ruijie_sam_recognition() {
+        return json!({
+            "state":"sam_sso",
+            "detail":"当前配置为锐捷 SAM/SSO；Classic 服务读取不适用，一期不提交凭据"
+        });
+    }
     let mut session = Session::new(cfg.http_options());
-    let is_index = |url: &str| {
-        http::parse_url(url).is_some_and(|(_, _, _, path)| {
-            path.split(['?', '#'])
-                .next()
-                .is_some_and(|p| p.to_ascii_lowercase().ends_with("/index.jsp"))
-        })
-    };
-    let url = if is_index(&cfg.auth_url) {
+    let url = if is_index_url(&cfg.auth_url) {
         cfg.auth_url.clone()
     } else {
-        match discover_index_url(cfg, &mut session) {
-            Ok(Some(url)) if is_index(&url) => url,
-            Ok(None) => return json!({"state":"online"}),
+        match find_login_index(cfg, &mut session) {
+            Ok(IndexLookup::Index(url)) if is_index_url(&url) => url,
+            Ok(IndexLookup::Online) => return json!({"state":"online"}),
+            Ok(IndexLookup::Sam(clue)) => {
+                return json!({
+                    "state":"sam_sso",
+                    "detail": sam_sso::describe_clue(&clue)
+                })
+            }
+            Ok(IndexLookup::LegacySso) => {
+                return json!({
+                    "state":"sam_sso",
+                    "detail":"检测到旧版统一身份/SSO 标记"
+                })
+            }
             _ => return json!({"state":"portal_unavailable"}),
         }
     };
     match session.get(&url) {
-        Ok(response) if response.status == 200 => static_services(&response.body),
+        Ok(response) => {
+            let location = response.header("location");
+            if let Some(clue) = sam_sso::inspect_page(&url, location, &response.body) {
+                json!({"state":"sam_sso", "detail":sam_sso::describe_clue(&clue)})
+            } else if sam_sso::legacy_sso_marker(&response.body)
+                || location.is_some_and(sam_sso::legacy_sso_marker)
+            {
+                json!({"state":"sam_sso", "detail":"检测到旧版统一身份/SSO 标记"})
+            } else if response.status == 200 {
+                static_services(&response.body)
+            } else {
+                json!({"state":"portal_unavailable"})
+            }
+        }
         _ => json!({"state":"portal_unavailable"}),
     }
 }
@@ -527,47 +569,117 @@ fn static_services(html: &str) -> Value {
     json!({"state":"ok","services":services})
 }
 
-/// 触发拦截并提取 index.jsp 的 queryString。
-fn discover_portal(cfg: &Config, session: &mut Session) -> Result<Option<Portal>, String> {
-    // 用户直接给了 index.jsp?queryString 时，不再触发探测。
-    if let Some(portal) = portal_from_url(&cfg.auth_url) {
-        return Ok(Some(portal));
-    }
-
-    discover_index_url(cfg, session)?
-        .map(|url| portal_from_url(&url).ok_or_else(|| "门户 index.jsp 地址无法解析".to_string()))
-        .transpose()
+enum IndexLookup {
+    Index(String),
+    Online,
+    Sam(Clue),
+    LegacySso,
 }
 
-fn discover_index_url(cfg: &Config, session: &mut Session) -> Result<Option<String>, String> {
+enum PortalLookup {
+    Portal(Portal),
+    Online,
+    Sam(Clue),
+    LegacySso,
+}
+
+/// 触发拦截并提取 index.jsp 的 queryString；发现 SAM/SSO 时在提交前停止。
+fn discover_portal(cfg: &Config, session: &mut Session) -> Result<PortalLookup, String> {
+    // 用户直接给了 index.jsp?queryString 时，不再触发探测。
+    if let Some(portal) = portal_from_url(&cfg.auth_url) {
+        return Ok(PortalLookup::Portal(portal));
+    }
+
+    match find_login_index(cfg, session)? {
+        IndexLookup::Index(url) => portal_from_url(&url)
+            .map(PortalLookup::Portal)
+            .ok_or_else(|| "门户 index.jsp 地址无法解析".to_string()),
+        IndexLookup::Online => Ok(PortalLookup::Online),
+        IndexLookup::Sam(clue) => Ok(PortalLookup::Sam(clue)),
+        IndexLookup::LegacySso => Ok(PortalLookup::LegacySso),
+    }
+}
+
+fn is_index_url(url: &str) -> bool {
+    http::parse_url(url).is_some_and(|(_, _, _, path)| {
+        path.split(['?', '#'])
+            .next()
+            .is_some_and(|p| p.to_ascii_lowercase().ends_with("/index.jsp"))
+    })
+}
+
+fn find_login_index(cfg: &Config, session: &mut Session) -> Result<IndexLookup, String> {
     let response = session
         .get(&cfg.check_url)
         .map_err(|error| format!("触发门户失败：{error}"))?;
-    if response.status == 204 {
-        return Ok(None);
+    if crate::cuit_cas::online(&response) {
+        return Ok(IndexLookup::Online);
     }
 
-    let mut index_url = response
-        .header("location")
-        .filter(|location| location.contains("index.jsp"))
-        .map(|location| {
-            crate::web::resolve_url(&cfg.check_url, location)
-                .unwrap_or_else(|| location.to_string())
-        });
-
-    if index_url.is_none() {
-        index_url = find_index_url(&response.body)
-            .map(|url| crate::web::resolve_url(&cfg.check_url, &url).unwrap_or(url));
+    if let Some(location) = response.header("location") {
+        if let Some(clue) = sam_sso::clue_from_redirect(&cfg.check_url, location) {
+            return Ok(IndexLookup::Sam(clue));
+        }
+        if sam_sso::legacy_sso_marker(location) {
+            return Ok(IndexLookup::LegacySso);
+        }
+        let resolved = crate::web::resolve_url(&cfg.check_url, location);
+        if let Some(url) = resolved.as_deref().filter(|url| is_index_url(url)) {
+            return Ok(IndexLookup::Index(url.to_string()));
+        }
+        // 重定向到普通门户落地页时只跟随一次，读取其中的 iframe 或 index.jsp。
+        if let Some(resolved) = resolved {
+            if let Ok(page) = session.get(&resolved) {
+                if let Some(clue) =
+                    sam_sso::inspect_page(&resolved, page.header("location"), &page.body)
+                {
+                    return Ok(IndexLookup::Sam(clue));
+                }
+                if sam_sso::legacy_sso_marker(&page.body)
+                    || page
+                        .header("location")
+                        .is_some_and(sam_sso::legacy_sso_marker)
+                {
+                    return Ok(IndexLookup::LegacySso);
+                }
+                if let Some(location) = page.header("location") {
+                    if let Some(url) =
+                        crate::web::resolve_url(&resolved, location).filter(|url| is_index_url(url))
+                    {
+                        return Ok(IndexLookup::Index(url));
+                    }
+                }
+                if let Some(url) = find_index_url(&page.body)
+                    .map(|url| crate::web::resolve_url(&resolved, &url).unwrap_or(url))
+                {
+                    return Ok(IndexLookup::Index(url));
+                }
+            }
+        }
+    } else {
+        if let Some(clue) = sam_sso::inspect_page(&cfg.check_url, None, &response.body) {
+            return Ok(IndexLookup::Sam(clue));
+        }
+        if sam_sso::legacy_sso_marker(&response.body) {
+            return Ok(IndexLookup::LegacySso);
+        }
+        if let Some(url) = find_index_url(&response.body)
+            .map(|url| crate::web::resolve_url(&cfg.check_url, &url).unwrap_or(url))
+        {
+            return Ok(IndexLookup::Index(url));
+        }
     }
-    let index_url = index_url.ok_or_else(|| {
-        "未从门户拦截页提取到 index.jsp?queryString；请确认已连接校园网，或在认证地址中填写完整 index.jsp URL".to_string()
-    })?;
-    Ok(Some(index_url))
+
+    Err("未从门户拦截页提取到 index.jsp?queryString；请确认已连接校园网，或在认证地址中填写完整 index.jsp URL".into())
 }
 
 fn portal_from_url(url: &str) -> Option<Portal> {
     let (scheme, host, port, path) = http::parse_url(url)?;
-    let query = path.split_once('?')?.1.split('#').next()?.to_string();
+    let (index, query) = path.split_once('?')?;
+    if !index.to_ascii_lowercase().ends_with("/index.jsp") {
+        return None;
+    }
+    let query = query.to_owned();
     if query.is_empty() {
         return None;
     }
@@ -609,7 +721,14 @@ fn find_index_url(body: &str) -> Option<String> {
     let position = body.find("index.jsp")?;
     let start = body[..position].rfind(['\'', '"'])? + 1;
     let end = position + body[position..].find(['\'', '"'])?;
-    Some(crate::web::html_unescape(&body[start..end]))
+    let candidate = crate::web::html_unescape(&body[start..end]);
+    // 只接受路径最后一段就是 index.jsp 的地址；查询值里的同名片段不算。
+    let path = candidate.split(['?', '#']).next().unwrap_or("");
+    path.rsplit('/')
+        .next()
+        .and_then(|last| last.split(';').next())
+        .is_some_and(|last| last.eq_ignore_ascii_case("index.jsp"))
+        .then_some(candidate)
 }
 
 fn query_value(query: &str, key: &str) -> Option<String> {
@@ -680,7 +799,8 @@ fn page_info(portal: &Portal, session: &mut Session) -> Result<(String, String),
     if !(200..300).contains(&response.status) {
         return Err(format!("pageInfo HTTP {}", response.status));
     }
-    let value = parse_json(&response.body).ok_or_else(|| "pageInfo 响应不是 JSON".to_string())?;
+    let value = crate::auth::json_object(&response.body)
+        .ok_or_else(|| "pageInfo 响应不是 JSON".to_string())?;
     let exponent = value
         .get("publicKeyExponent")
         .and_then(Value::as_str)
@@ -787,26 +907,25 @@ fn rsa_encrypt_js(secret: &str, exponent_hex: &str, modulus_hex: &str) -> Result
     Ok(blocks.join(" "))
 }
 
-fn parse_json(body: &str) -> Option<Value> {
-    let text = body.trim().trim_start_matches('\u{feff}');
-    serde_json::from_str(text).ok().or_else(|| {
-        let start = text.find('{')?;
-        let end = text.rfind('}')?;
-        serde_json::from_str(&text[start..=end]).ok()
-    })
+fn success_result(result: &Value) -> bool {
+    match result {
+        Value::String(text) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "success" | "ok" | "1" | "true"
+        ),
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_i64() == Some(1),
+        _ => false,
+    }
 }
 
 fn interpret(body: &str) -> AuthOutcome {
-    let Some(value) = parse_json(body) else {
+    let Some(value) = crate::auth::json_object(body) else {
         return AuthOutcome::Failed {
             msg: "锐捷登录响应不是 JSON".into(),
         };
     };
-    let result = value
-        .get("result")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let result = value.get("result");
     let message = value
         .get("message")
         .and_then(Value::as_str)
@@ -814,8 +933,8 @@ fn interpret(body: &str) -> AuthOutcome {
         .unwrap_or("")
         .to_string();
 
-    if matches!(result.as_str(), "success" | "ok" | "1" | "true")
-        || message.to_ascii_lowercase().contains("success")
+    if result.is_some_and(success_result)
+        || result.is_none() && message.trim().eq_ignore_ascii_case("success")
     {
         return AuthOutcome::Success;
     }
@@ -838,7 +957,7 @@ fn interpret(body: &str) -> AuthOutcome {
     }
     AuthOutcome::Failed {
         msg: if message.is_empty() {
-            format!("锐捷认证失败（result={result}）")
+            "锐捷门户未确认登录成功".into()
         } else {
             format!("锐捷认证失败：{}", safe_message(&message))
         },
@@ -956,6 +1075,21 @@ mod tests {
             find_index_url(body).as_deref(),
             Some("http://10.0.0.1/eportal/index.jsp?wlanuserip=1.2.3.4&mac=aa-bb")
         );
+        assert!(find_index_url(
+            "<script>location='http://10.0.0.1/portal?next=/eportal/index.jsp'</script>"
+        )
+        .is_none());
+        assert!(find_index_url(
+            "<script>location='http://10.0.0.1/eportal/index.jsp/extra'</script>"
+        )
+        .is_none());
+        assert_eq!(
+            find_index_url(
+                "<script>location='http://10.0.0.1/eportal/index.jsp;jsessionid=x?wlanuserip=1'</script>"
+            )
+            .as_deref(),
+            Some("http://10.0.0.1/eportal/index.jsp;jsessionid=x?wlanuserip=1")
+        );
     }
 
     #[test]
@@ -1051,6 +1185,8 @@ mod tests {
 
     #[test]
     fn quickauth_interprets_business_messages() {
+        assert_eq!(interpret_quickauth(r#"{"result":1}"#), AuthOutcome::Success);
+        assert!(!interpret_quickauth(r#"{"result":"fail","message":"未认证成功"}"#).is_ok());
         assert_eq!(
             interpret_quickauth(r#"{"message":"认证成功"}"#),
             AuthOutcome::Success
@@ -1235,8 +1371,240 @@ mod tests {
         format!("http://{addr}")
     }
 
+    fn response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn serve_sequence(responses: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        use std::time::Instant;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            let started = Instant::now();
+            let mut served = 0usize;
+            while started.elapsed() < Duration::from_secs(3) {
+                if served >= responses.len() && started.elapsed() > Duration::from_millis(120) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut raw = [0u8; 4096];
+                        let count = stream.read(&mut raw).unwrap_or(0);
+                        let request = String::from_utf8_lossy(&raw[..count]).to_string();
+                        lines.push(request.lines().next().unwrap_or("").to_string());
+                        let reply = responses.get(served).cloned().unwrap_or_else(|| {
+                            "HTTP/1.1 500 Unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                        });
+                        served += 1;
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            lines
+        });
+        (format!("http://{addr}"), worker)
+    }
+
+    #[test]
+    fn get_sends_cookies_only_to_the_setting_origin() {
+        use std::io::{BufRead, BufReader, Write};
+        let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let portal = listen();
+        let identity = listen();
+        let a = format!("http://{}/", portal.local_addr().unwrap());
+        let b = format!("http://{}/", identity.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut sent = Vec::new();
+            for (listener, headers) in [
+                (&portal, "Set-Cookie: SID=example\r\n"),
+                (&portal, ""),
+                (&identity, ""),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request: Vec<_> = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                sent.push(request.iter().any(|line| line == "Cookie: SID=example"));
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\n{headers}Content-Length: 0\r\n\r\n"
+                )
+                .unwrap();
+            }
+            sent
+        });
+        let mut session = Session::new(HttpOptions::default());
+        for url in [&a, &a, &b] {
+            session.get(url).unwrap();
+        }
+        assert_eq!(server.join().unwrap(), [false, true, false]);
+    }
+
+    #[test]
+    fn reading_a_classic_index_with_an_identity_iframe_stops() {
+        let (base, server) = serve_sequence(vec![response(
+            "<iframe src='/sam-sso/login?ticket=private'></iframe>",
+        )]);
+        let cfg = Config {
+            protocol: "ruijie_eportal".into(),
+            auth_url: format!("{base}/eportal/index.jsp"),
+            ..Config::default()
+        };
+        let result = read_services(&cfg);
+        assert_eq!(result["state"], "sam_sso");
+        assert!(!result.to_string().contains("private"));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn explicit_sam_sso_identifies_identity_iframe_without_any_post() {
+        let (base, server) = serve_sequence(vec![response(
+            "<html><iframe src=\"/sam-sso/login?flowSessionId=private\"></iframe></html>",
+        )]);
+        let cfg = Config {
+            protocol: "ruijie_eportal".into(),
+            ruijie_variant: "sam_sso".into(),
+            auth_url: format!("{base}/portal/entry/pc/authenticate"),
+            student_id: "20240001".into(),
+            password: "example-secret".into(),
+            ..Config::default()
+        };
+        let outcome = authenticate(&cfg);
+        let text = outcome.to_json().to_string();
+        assert!(text.contains("sam_sso_identity_unverified"), "{text}");
+        assert!(!text.contains("example-secret"));
+        assert!(!text.contains("20240001"));
+        assert!(!text.contains("flowSessionId"));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /portal/entry/pc/authenticate "));
+        assert!(!requests.iter().any(|line| line.starts_with("POST ")));
+    }
+
+    #[test]
+    fn auto_known_entry_uses_sam_branch_without_classic_requests() {
+        let (base, server) = serve_sequence(vec![response("<html>entry page</html>")]);
+        let cfg = Config {
+            protocol: "ruijie_eportal".into(),
+            ruijie_variant: "auto".into(),
+            auth_url: format!("{base}/portal/entry/pc/authenticate"),
+            student_id: "20240001".into(),
+            password: "example-secret".into(),
+            ..Config::default()
+        };
+        let outcome = authenticate(&cfg);
+        let text = outcome.to_json().to_string();
+        assert!(text.contains("sam_sso_entry_unconfirmed"), "{text}");
+        assert!(!text.contains("example-secret"));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /portal/entry/pc/authenticate "));
+        assert!(!requests.iter().any(|line| line.starts_with("POST ")));
+    }
+
+    #[test]
+    fn auto_plain_base_stops_before_classic_on_sam_redirect() {
+        let (base, server) = serve_sequence(vec![
+            "HTTP/1.1 302 Found\r\nLocation: /sam-sso/login?flowSessionId=private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        ]);
+        let cfg = Config {
+            protocol: "ruijie_eportal".into(),
+            ruijie_variant: "auto".into(),
+            auth_url: format!("{base}/?next=quickauth.do"),
+            check_url: format!("{base}/check"),
+            student_id: "20240001".into(),
+            password: "example-secret".into(),
+            ..Config::default()
+        };
+        let outcome = authenticate(&cfg);
+        let text = outcome.to_json().to_string();
+        assert!(text.contains("sam_sso_stopped_before_classic"), "{text}");
+        assert!(!text.contains("example-secret"));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /check "));
+        assert!(!requests.iter().any(|line| line.starts_with("POST ")));
+    }
+
+    #[test]
+    fn auto_plain_base_stops_before_classic_on_sam_iframe() {
+        let (base, server) = serve_sequence(vec![response(
+            "<html><iframe src=\"/cas-sso/login\"></iframe></html>",
+        )]);
+        let cfg = Config {
+            protocol: "ruijie_eportal".into(),
+            ruijie_variant: "auto".into(),
+            auth_url: base.clone(),
+            check_url: format!("{base}/check"),
+            student_id: "20240001".into(),
+            password: "example-secret".into(),
+            ..Config::default()
+        };
+        let outcome = authenticate(&cfg);
+        let text = outcome.to_json().to_string();
+        assert!(text.contains("sam_sso_stopped_before_classic"), "{text}");
+        assert!(!text.contains("example-secret"));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /check "));
+        assert!(!requests.iter().any(|line| line.starts_with("POST ")));
+    }
+
+    #[test]
+    fn auto_plain_base_follows_landing_page_iframe_before_classic() {
+        let (base, server) = serve_sequence(vec![
+            "HTTP/1.1 302 Found\r\nLocation: /portal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            response("<html><iframe src=\"/sam-sso/login\"></iframe></html>"),
+        ]);
+        let cfg = Config {
+            protocol: "ruijie_eportal".into(),
+            ruijie_variant: "auto".into(),
+            auth_url: base.clone(),
+            check_url: format!("{base}/check"),
+            student_id: "20240001".into(),
+            password: "example-secret".into(),
+            ..Config::default()
+        };
+        let outcome = authenticate(&cfg);
+        let text = outcome.to_json().to_string();
+        assert!(text.contains("sam_sso_stopped_before_classic"), "{text}");
+        assert!(!text.contains("example-secret"));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET /check "));
+        assert!(requests[1].starts_with("GET /portal "));
+        assert!(!requests.iter().any(|line| line.starts_with("POST ")));
+    }
+
+    #[test]
+    fn sam_service_read_is_dispatched_without_network_or_credentials() {
+        let cfg = Config {
+            protocol: "ruijie_eportal".into(),
+            ruijie_variant: "sam_sso".into(),
+            auth_url: "http://127.0.0.1:9/portal/entry/pc/authenticate".into(),
+            password: "example-secret".into(),
+            ..Config::default()
+        };
+        let result = read_services(&cfg);
+        assert_eq!(result["state"], "sam_sso");
+        assert!(!result.to_string().contains("example-secret"));
+    }
     #[test]
     fn interprets_success_already_and_failure() {
+        assert_eq!(interpret(r#"{"result":true}"#), AuthOutcome::Success);
+        assert!(!interpret(r#"{"result":"fail","message":"unsuccessful"}"#).is_ok());
         assert_eq!(
             interpret(r#"{"result":"success","userIndex":"secret"}"#),
             AuthOutcome::Success

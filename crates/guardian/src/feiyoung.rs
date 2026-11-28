@@ -144,20 +144,14 @@ impl Adapter {
                 Err(_) => continue,
             };
             // 配置的探针已确认在线时，不让其他探针自身的跳转误判为校园拦截。
-            if probe == cfg.check_url
-                && (first.status == 204 || first.status == 200 && !looks_portal(&first.body))
-            {
-                return Ok(None);
+            match classify(&probe, &first) {
+                NetStatus::Connected if probe == cfg.check_url => return Ok(None),
+                NetStatus::Connected => connected = true,
+                NetStatus::CaptivePortal { .. } => intercepted = true,
+                _ => (),
             }
             if first.status == 204 {
-                connected = true;
                 continue;
-            }
-            if (300..400).contains(&first.status) || looks_portal(&first.body) {
-                intercepted = true;
-            }
-            if first.status == 200 && !looks_portal(&first.body) {
-                connected = true;
             }
             let mut url = probe.clone();
             let mut response = first;
@@ -235,7 +229,7 @@ impl Adapter {
 
     pub fn check(&mut self, cfg: &Config) -> NetStatus {
         match self.client.request(&cfg.check_url, None) {
-            Ok(response) => classify(&response),
+            Ok(response) => classify(&cfg.check_url, &response),
             Err(reason) => NetStatus::Disconnected { reason },
         }
     }
@@ -351,7 +345,7 @@ fn looks_portal(body: &str) -> bool {
     .iter()
     .any(|marker| lower.contains(marker))
 }
-fn classify(response: &http::Response) -> NetStatus {
+fn classify(url: &str, response: &http::Response) -> NetStatus {
     if response.status == 511
         || (300..400).contains(&response.status)
         || response.status == 200 && looks_portal(&response.body)
@@ -363,13 +357,7 @@ fn classify(response: &http::Response) -> NetStatus {
                 .unwrap_or_default(),
         };
     }
-    if matches!(response.status, 200 | 204) {
-        NetStatus::Connected
-    } else {
-        NetStatus::Disconnected {
-            reason: format!("校园出口检测返回 HTTP {}", response.status),
-        }
-    }
+    crate::netcheck::classify(url, response, false)
 }
 
 fn percent_decode(value: &str) -> Option<String> {
@@ -486,20 +474,26 @@ mod tests {
     fn error_http_and_login_forms_are_not_online() {
         for status in [401, 404, 500] {
             assert!(matches!(
-                classify(&http::Response {
-                    status,
-                    headers: vec![],
-                    body: String::new()
-                }),
+                classify(
+                    "http://fixture/check",
+                    &http::Response {
+                        status,
+                        headers: vec![],
+                        body: String::new()
+                    }
+                ),
                 NetStatus::Disconnected { .. }
             ));
         }
         assert!(matches!(
-            classify(&http::Response {
-                status: 200,
-                headers: vec![],
-                body: "school_hbct page_auth.jsp".into()
-            }),
+            classify(
+                "http://fixture/check",
+                &http::Response {
+                    status: 200,
+                    headers: vec![],
+                    body: "school_hbct page_auth.jsp".into()
+                }
+            ),
             NetStatus::CaptivePortal { .. }
         ));
     }

@@ -95,7 +95,7 @@ pub struct Config {
     pub portal_resolve_ip: Option<String>,
     /// HTTPS 连接失败时是否允许尝试 HTTP:801；证书错误不降级。
     pub allow_http_fallback: bool,
-    /// 锐捷变种：auto、classic、quickauth。
+    /// 锐捷变种：auto、classic、quickauth、sam_sso。
     pub ruijie_variant: String,
     /// 锐捷 ePortal 密码模式：auto、plain、rsa、rsa_mac、rsa_js、rsa_js_mac。
     pub ruijie_password_mode: String,
@@ -112,6 +112,8 @@ pub struct Config {
     pub jsonp_js_version: String,
     pub jsonp_version: String,
     pub jsonp_callback: String,
+    pub jsonp_user_agent: String,
+    pub jsonp_accept_language: String,
     pub jsonp_v_mode: String,
     /// 未编码的附加 key=value 列表；用于学校特有的 JSONP 参数。
     pub jsonp_extra: String,
@@ -161,6 +163,18 @@ pub struct Config {
     pub max_retries: u32,
 }
 
+pub fn wenzhou_template() -> &'static serde_json::Value {
+    static TEMPLATE: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        serde_json::from_str(include_str!("../assets/drcom-dr1003.json"))
+            .expect("内置温州模板格式错误")
+    })
+}
+
+pub fn valid_header_value(value: &str) -> bool {
+    value.len() <= 512 && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -174,6 +188,8 @@ impl Default for Config {
             jsonp_js_version: "4.1.3".into(),
             jsonp_version: "3015".into(),
             jsonp_callback: "dr1005".into(),
+            jsonp_user_agent: String::new(),
+            jsonp_accept_language: String::new(),
             jsonp_v_mode: "fixed".into(),
             jsonp_extra: String::new(),
             legacy_mkkey: String::new(),
@@ -227,6 +243,13 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn ruijie_sam_recognition(&self) -> bool {
+        self.protocol == "ruijie_eportal"
+            && (self.ruijie_variant == "sam_sso"
+                || self.ruijie_variant == "auto"
+                    && crate::sam_sso::known_entry(&self.auth_url).is_some())
+    }
+
     /// 归一化认证地址（generic 模板）。完整 URL 原样保留；裸主机补默认端点。
     pub fn normalize_auth_url(raw: &str) -> String {
         Self::normalize_auth_url_for(raw, "generic")
@@ -381,7 +404,7 @@ impl Config {
                     .unwrap_or_else(|| self.portal_base())
             );
         }
-        format!("{}/srun_portal_pc.php?ac_id=1&", self.portal_base())
+        format!("{}/", self.portal_base())
     }
 
     /// 可选在线状态查询 URL。用户配置优先；BISTU 默认 443。
@@ -461,19 +484,67 @@ impl Config {
         }
     }
 
+    // A private portal IP can be reused by other schools. Only infer defaults for
+    // this exact endpoint and an untouched JSONP profile; manual mode opts out.
+    fn school_options(
+        section: &Section,
+    ) -> Option<&'static serde_json::Map<String, serde_json::Value>> {
+        let get = |key: &str| section.get(key).map(str::trim);
+        let url = get("auth_url")?;
+        if url.is_empty()
+            || get("jsonp_auto_profile").and_then(parse_bool) == Some(false)
+            || get("protocol").unwrap_or("eportal_jsonp") != "eportal_jsonp"
+            || get("operator").unwrap_or("campus") != "campus"
+            || url.contains(['?', '#'])
+        {
+            return None;
+        }
+        let school = wenzhou_template();
+        if Self::normalize_auth_url(url) != school["auth_url"].as_str()? {
+            return None;
+        }
+        let options = school["options"].as_object()?;
+        for key in options.keys().map(String::as_str).chain(["account_suffix"]) {
+            let Some(value) = get(key) else { continue };
+            let default = match key {
+                "portal_preset" => "generic",
+                "account_prefix_mode" | "account_suffix_mode" => "auto",
+                "wlan_user_mac" => "000000000000",
+                "jsonp_callback" => "dr1005",
+                "jsonp_js_version" => "4.1.3",
+                "jsonp_version" => "3015",
+                "jsonp_v_mode" if matches!(value, "fixed" | "random") => continue,
+                "jsonp_v_mode" => return None,
+                _ => "",
+            };
+            if value != default {
+                return None;
+            }
+        }
+        Some(options)
+    }
+
     /// 解析 UCI 文本。缺失字段保留默认值。
     pub fn parse(text: &str) -> Self {
-        let sections = parse_uci(text);
+        let mut sections = parse_uci(text);
         let mut cfg = Config::default();
 
         // 取名为 main 的节；没有 main 时沿用第一个节
-        let Some(sec) = sections
+        let index = sections
             .iter()
-            .find(|s| s.name.as_deref() == Some("main"))
-            .or_else(|| sections.first())
-        else {
+            .position(|s| s.name.as_deref() == Some("main"))
+            .unwrap_or(0);
+        let Some(sec) = sections.get_mut(index) else {
             return cfg;
         };
+        if let Some(options) = Self::school_options(sec) {
+            sec.options.extend(options.iter().map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.as_str().expect("模板参数必须是字符串").to_owned(),
+                )
+            }));
+        }
 
         if let Some(v) = sec.get("enabled") {
             if let Some(b) = parse_bool(v) {
@@ -522,6 +593,8 @@ impl Config {
             ("jsonp_js_version", &mut cfg.jsonp_js_version),
             ("jsonp_version", &mut cfg.jsonp_version),
             ("jsonp_callback", &mut cfg.jsonp_callback),
+            ("jsonp_user_agent", &mut cfg.jsonp_user_agent),
+            ("jsonp_accept_language", &mut cfg.jsonp_accept_language),
             ("jsonp_v_mode", &mut cfg.jsonp_v_mode),
             ("jsonp_extra", &mut cfg.jsonp_extra),
             ("legacy_mkkey", &mut cfg.legacy_mkkey),
@@ -710,6 +783,11 @@ impl Config {
                 if !matches!(self.jsonp_v_mode.as_str(), "fixed" | "random" | "timestamp") {
                     problems.push("JSONP v 模式必须为 fixed、random 或 timestamp".into());
                 }
+                if !valid_header_value(&self.jsonp_user_agent)
+                    || !valid_header_value(&self.jsonp_accept_language)
+                {
+                    problems.push("JSONP 请求头仅支持最多 512 字节的可打印 ASCII 字符".into());
+                }
                 if crate::auth::jsonp_params(&self.jsonp_extra).is_err() {
                     problems.push(
                         "JSONP 附加参数格式错误，不能覆盖账号、密码、IP、MAC 或 callback".into(),
@@ -719,10 +797,28 @@ impl Config {
             "ruijie_eportal" => {
                 if !matches!(
                     self.ruijie_variant.as_str(),
-                    "auto" | "classic" | "quickauth"
+                    "auto" | "classic" | "quickauth" | "sam_sso" | "cuit_cas"
                 ) {
-                    problems
-                        .push("锐捷变种必须为 auto、classic 或 quickauth（ruijie_variant）".into());
+                    problems.push(
+                        "锐捷变种必须为 auto、classic、quickauth、sam_sso 或 cuit_cas（ruijie_variant）"
+                            .into(),
+                    );
+                }
+                if self.ruijie_variant == "cuit_cas"
+                    && !crate::cuit_cas::fixed_entry(&self.auth_url)
+                {
+                    problems.push(
+                        "成都 CAS 需要固定门户源站或入口地址，不能包含会话数据（auth_url）".into(),
+                    );
+                }
+                if self.ruijie_variant == "sam_sso"
+                    && crate::sam_sso::known_entry(&self.auth_url)
+                        .is_some_and(|kind| kind.is_identity())
+                {
+                    problems.push(
+                        "SAM/SSO 的认证地址必须是门户固定入口，不能直接使用独立身份域（auth_url）"
+                            .into(),
+                    );
                 }
                 if !matches!(
                     self.ruijie_password_mode.as_str(),
@@ -859,10 +955,11 @@ impl Config {
             );
         }
 
-        if self.student_id.trim().is_empty() {
+        let sam_recognition = self.ruijie_sam_recognition();
+        if self.student_id.trim().is_empty() && !sam_recognition {
             problems.push("账号未填写（student_id）".into());
         }
-        if self.password.is_empty() {
+        if self.password.is_empty() && !sam_recognition {
             problems.push("密码未填写（password）".into());
         }
         if self.auth_url.trim().is_empty()
@@ -1371,6 +1468,38 @@ config campus-auth-router 'main'
     }
 
     #[test]
+    fn parse_and_validate_sam_sso_variant() {
+        let cfg = Config::parse(
+            "config x 'main'\noption protocol 'ruijie_eportal'\noption auth_url 'http://10.0.0.1/portal/entry/pc/authenticate'\noption student_id '20240001'\noption password 'p'\noption ruijie_variant 'sam_sso'\n",
+        );
+        assert_eq!(cfg.ruijie_variant, "sam_sso");
+        assert_eq!(cfg.account_value_for("ruijie_eportal"), "20240001");
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+        let no_password = Config {
+            student_id: String::new(),
+            password: String::new(),
+            ..cfg.clone()
+        };
+        assert!(
+            no_password.validate().is_empty(),
+            "SAM 一期不应要求未提交的密码: {:?}",
+            no_password.validate()
+        );
+        let bad = Config {
+            ruijie_variant: "sso".into(),
+            ..cfg
+        };
+        assert!(bad.validate().join(";").contains("ruijie_variant"));
+        let identity = Config {
+            protocol: "ruijie_eportal".into(),
+            ruijie_variant: "sam_sso".into(),
+            auth_url: "https://sso.example/sam-sso/login?flowSessionId=secret".into(),
+            ..Config::default()
+        };
+        assert!(identity.validate().join(";").contains("独立身份域"));
+    }
+
+    #[test]
     fn validate_ruijie_modes() {
         let mut cfg = Config {
             protocol: "ruijie_eportal".into(),
@@ -1419,6 +1548,39 @@ config campus-auth-router 'main'
         assert_eq!(cfg.account_value(), "stu-123@dx");
         let old = Config::parse(&config.replace("bistu_fields", "bistu"));
         assert_eq!(old.jsonp_callback, "dr1004");
+    }
+
+    #[test]
+    fn infer_wenzhou_only_with_matching_endpoint_and_unmodified_defaults() {
+        let packaged = include_str!("../../../openwrt/files/etc/config/campus-auth-router");
+        let base = format!("{packaged}\noption auth_url '10.255.1.1'\n");
+        let inferred = Config::parse(&base);
+        assert_eq!(inferred.jsonp_callback, "dr1003");
+        assert_eq!(inferred.jsonp_v_mode, "fixed");
+        assert_eq!(inferred.jsonp_version, "4122");
+        assert!(inferred.jsonp_extra.contains("business_type=0"));
+        for line in [
+            "option protocol 'srun'",
+            "option operator 'unicom'",
+            "option portal_preset 'manual'",
+            "option jsonp_auto_profile '0'",
+            "option account_prefix_mode 'none'",
+            "option jsonp_v_mode 'timestamp'",
+            "option jsonp_user_agent 'Custom'",
+            "option auth_url 'http://10.255.1.1:802/'",
+            "option auth_url '10.255.1.1?x=1'",
+            "option auth_url 'http://10.255.1.1:801/other'",
+        ] {
+            assert_eq!(
+                Config::parse(&format!("{base}{line}")).jsonp_callback,
+                "dr1005",
+                "{line}"
+            );
+        }
+        assert_eq!(
+            Config::parse(&format!("{base}option jsonp_callback 'custom'")).jsonp_callback,
+            "custom"
+        );
     }
 
     #[test]
@@ -1530,10 +1692,7 @@ config campus-auth-router 'main'
             ..Config::default()
         };
         assert_eq!(cfg.portal_base(), "http://10.0.0.1:801");
-        assert_eq!(
-            cfg.login_page_url(),
-            "http://10.0.0.1:801/srun_portal_pc.php?ac_id=1&"
-        );
+        assert_eq!(cfg.login_page_url(), "http://10.0.0.1:801/");
         cfg.portal_preset = "bistu".into();
         assert_eq!(cfg.login_page_url(), "http://10.0.0.1/a79.htm");
     }

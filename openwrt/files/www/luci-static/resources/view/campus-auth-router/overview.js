@@ -185,6 +185,8 @@ return view.extend({
 			this.authButton.disabled = !!this.authBusy;
 
 		/* ── 守护进程 ── */
+		var samAuto = st.protocol === 'ruijie_eportal' && st.ruijie_variant === 'auto' &&
+			st.ruijie_sam_recognition === true;
 		var protocolLabel = '—';
 		if (st.protocol === 'eportal_legacy')
 			protocolLabel = 'Dr.COM 老通道（待实网验证）';
@@ -199,8 +201,12 @@ return view.extend({
 		else if (st.protocol === 'ruijie_eportal') {
 			if (st.ruijie_variant === 'quickauth')
 				protocolLabel = '锐捷 QuickAuth';
+			else if (st.ruijie_variant === 'cuit_cas')
+				protocolLabel = '成都信息工程大学 SAM/CAS（实验性登录）';
 			else if (st.ruijie_variant === 'classic')
 				protocolLabel = '锐捷 ePortal（经典 InterFace.do）';
+			else if (st.ruijie_variant === 'sam_sso' || samAuto)
+				protocolLabel = samAuto ? '锐捷 SAM / SSO（自动，一期仅识别）' : '锐捷 SAM / SSO（一期仅识别）';
 			else
 				protocolLabel = '锐捷 ePortal（自动）';
 		}
@@ -238,6 +244,8 @@ return view.extend({
 				(session.next_keepalive_secs != null ? String(session.next_keepalive_secs) + ' 秒后' : '等待登录')]);
 			if (session.last_keepalive_error) daemonRows.push(['保活错误', state.displayMessage(session.last_keepalive_error)]);
 		}
+		if (st.protocol === 'ruijie_eportal' && (st.ruijie_variant === 'sam_sso' || samAuto))
+			daemonRows.push(['适配验证', 'SAM/SSO 一期只识别入口与身份页线索；不下发账号密码，登录流程尚未验证']);
 		dom.content(this.daemonNode, [ infoTable(daemonRows) ]);
 
 		/* ── 网络 ── */

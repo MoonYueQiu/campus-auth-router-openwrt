@@ -13,6 +13,7 @@ pub struct Session {
     cfg: Option<Box<Config>>,
     feiyoung: Option<feiyoung::Adapter>,
     keepalive_error: Option<String>,
+    last_ac: Option<(String, String, String)>,
 }
 
 impl Session {
@@ -23,6 +24,65 @@ impl Session {
             self.keepalive_error = None;
             self.cfg = session_cfg.map(|cfg| Box::new(cfg.clone()));
         }
+    }
+    /// Manual, daemon and standalone CLI operations use the same release criteria.
+    pub fn checked_login(
+        &mut self,
+        cfg: &Config,
+        observed: Option<&NetStatus>,
+        timeout: Duration,
+    ) -> (AuthOutcome, Option<NetStatus>) {
+        let issues = cfg.validate();
+        if !issues.is_empty() {
+            return (
+                AuthOutcome::Failed {
+                    msg: issues.join("；"),
+                },
+                observed.cloned(),
+            );
+        }
+        let needs_ac = matches!(cfg.protocol.as_str(), "eportal_jsonp" | "srun");
+        let before = observed
+            .cloned()
+            .or_else(|| needs_ac.then(|| self.check(cfg, timeout)));
+        if let Some(NetStatus::CaptivePortal { redirect }) = &before {
+            let ac = netcheck::extract_ac_params(redirect);
+            // A new interception may belong to a different controller.
+            self.last_ac = Some(ac);
+        }
+        let ac = self.last_ac.clone();
+        let outcome = self.authenticate(
+            cfg,
+            ac.as_ref()
+                .map(|(i, n, u)| (i.as_str(), n.as_str(), u.as_str())),
+        );
+        if !outcome.is_ok() {
+            return (outcome, before);
+        }
+        // These adapters already confirm network release as part of their own exchange.
+        if matches!(cfg.protocol.as_str(), "feiyoung_hbct" | "feiyoung_wispr")
+            || cfg.protocol == "ruijie_eportal" && cfg.ruijie_variant == "cuit_cas"
+        {
+            return (outcome, Some(NetStatus::Connected));
+        }
+        let mut net = self.check(cfg, timeout);
+        if net != NetStatus::Connected {
+            // Allow firewall/DNS propagation without submitting credentials again.
+            std::thread::sleep(Duration::from_secs(1));
+            net = self.check(cfg, timeout);
+        }
+        let reason = match &net {
+            NetStatus::Connected => return (outcome, Some(net)),
+            NetStatus::CaptivePortal { .. } => "出口仍被认证门户拦截",
+            NetStatus::DnsPending => "出口 DNS 尚未就绪",
+            NetStatus::Disconnected { reason } => reason.as_str(),
+        };
+        (
+            AuthOutcome::NetworkError {
+                msg: format!("门户已接受认证，联网复检未通过：{}", reason),
+            },
+            Some(net),
+        )
     }
     pub fn authenticate(&mut self, cfg: &Config, ac: Option<(&str, &str, &str)>) -> AuthOutcome {
         self.prepare(cfg);
@@ -59,7 +119,11 @@ impl Session {
     pub fn check(&mut self, cfg: &Config, timeout: Duration) -> NetStatus {
         self.prepare(cfg);
         if cfg.protocol != "feiyoung_hbct" {
-            return netcheck::check(&cfg.check_url, timeout);
+            return netcheck::check_portal(
+                &cfg.check_url,
+                timeout,
+                cfg.protocol == "ruijie_eportal" && cfg.ruijie_variant == "cuit_cas",
+            );
         }
         match feiyoung::Adapter::new(cfg) {
             Ok(mut adapter) => {

@@ -23,15 +23,22 @@ pub fn run(cfg: &Config) -> Result<Value, String> {
     }
     let probe_url = cfg.check_url.trim();
     if http::parse_url(probe_url).is_none() {
-        return Err(format!("连通性检测地址无法解析：{probe_url}"));
+        return Err("连通性检测地址无法解析".into());
     }
 
     let options = cfg.http_options();
     let first = http::get_with(probe_url, TIMEOUT, &options).map_err(|e| e.to_string())?;
-    let mut redirect = first.header("location").unwrap_or("").to_string();
+    let mut redirect = if (300..400).contains(&first.status) {
+        first.header("location").unwrap_or("")
+    } else {
+        ""
+    }
+    .to_string();
     if redirect.is_empty() && first.status == 200 {
         redirect = find_url_in_body(&first.body)
-            .filter(|url| accepts_body_redirect(probe_url, url))
+            .filter(|url| {
+                accepts_body_redirect(probe_url, url) && crate::sam_sso::known_entry(url).is_none()
+            })
             .unwrap_or_default();
     }
 
@@ -41,25 +48,18 @@ pub fn run(cfg: &Config) -> Result<Value, String> {
         crate::web::resolve_url(probe_url, &redirect).ok_or("门户重定向地址无效")?
     };
 
-    let (page_status, page_body) = if !portal_url.is_empty() && portal_url != probe_url {
-        match http::get_with(&portal_url, TIMEOUT, &options) {
-            Ok(resp) => (Some(resp.status), resp.body),
-            Err(_) => (None, String::new()),
-        }
+    let follow = !portal_url.is_empty() && portal_url != probe_url;
+    let page = if follow {
+        http::get_with(&portal_url, TIMEOUT, &options).ok()
     } else {
-        (Some(first.status), first.body.clone())
+        None
     };
-
-    let source = if page_body.is_empty() {
-        first.body.as_str()
-    } else {
-        &page_body
-    };
-    let ac = if !redirect.is_empty() {
-        netcheck::extract_ac_params(&redirect)
-    } else {
-        (String::new(), String::new(), String::new())
-    };
+    let response = if follow { page.as_ref() } else { Some(&first) };
+    let page_status = response.map(|r| r.status);
+    let source = response.map_or("", |r| r.body.as_str());
+    let location = response
+        .filter(|r| (300..400).contains(&r.status))
+        .and_then(|r| r.header("location"));
     // SRun 参数前置：即使页面没有 srun 关键字，只要 ac_id + enc 可解析，
     // 也判为 SRun 候选。probe_params 只读，不提交凭据。
     let page_url = if portal_url.is_empty() {
@@ -67,8 +67,17 @@ pub fn run(cfg: &Config) -> Result<Value, String> {
     } else {
         &portal_url
     };
-    let mut analysis = analyze_source(source, page_url);
-    let srun_probe = crate::srun::probe_params(cfg, page_url, source, &redirect);
+    let mut analysis = analyze_page(source, page_url, location);
+    let ac = if analysis.sam_sso.is_none() && !redirect.is_empty() {
+        netcheck::extract_ac_params(&redirect)
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+    let srun_probe = if analysis.sam_sso.is_none() {
+        crate::srun::probe_params(cfg, page_url, source, &redirect)
+    } else {
+        Default::default()
+    };
     if srun_probe.usable() {
         analysis.srun = true;
         analysis.jsonp_url = None;
@@ -96,6 +105,7 @@ pub fn run(cfg: &Config) -> Result<Value, String> {
         && !analysis.ruijie
         && !analysis.ruijie_quickauth
         && !analysis.ruijie_sso
+        && analysis.sam_sso.is_none()
         && !analysis.srun
         && !analysis.wispr
         && (analysis.jsonp_url.is_some()
@@ -165,6 +175,21 @@ pub fn run(cfg: &Config) -> Result<Value, String> {
             patch.insert("auth_url".into(), json!(url));
         }
     }
+    if let Some(clue) = &analysis.sam_sso {
+        patch.insert("protocol".into(), json!("ruijie_eportal"));
+        patch.insert("ruijie_variant".into(), json!("sam_sso"));
+        // A confirmed portal entry remains usable even if its iframe is on an identity origin.
+        let page_entry = crate::sam_sso::clue_for_url(page_url);
+        let entry = page_entry
+            .as_ref()
+            .filter(|c| c.kind == crate::sam_sso::ClueKind::Entry)
+            .or_else(|| (clue.kind == crate::sam_sso::ClueKind::Entry).then_some(clue));
+        if let Some(entry) = entry {
+            if confirmed_host || crate::web::origin(&entry.url) != crate::web::origin(probe_url) {
+                patch.insert("auth_url".into(), json!(entry.url));
+            }
+        }
+    }
     let mut warnings = std::mem::take(&mut analysis.warnings);
     if let Some(data) = load_config
         .as_ref()
@@ -178,7 +203,12 @@ pub fn run(cfg: &Config) -> Result<Value, String> {
         warnings.push("未能读取 loadConfig；端点按页面/重定向推导，请核对端口和路径，尤其是 HTTPS 802 与 443 的分工。".into());
     }
 
-    if direct_portal && !confirmed_host && !analysis.feiyoung && !analysis.wispr {
+    if direct_portal
+        && !confirmed_host
+        && analysis.sam_sso.is_none()
+        && !analysis.feiyoung
+        && !analysis.wispr
+    {
         if patch.get("protocol").and_then(Value::as_str) == Some(cfg.protocol.as_str())
             || (cfg.protocol == "eportal_jsonp" && analysis.jsonp_url.is_some())
             || (cfg.protocol == "eportal_legacy" && analysis.legacy_url.is_some())
@@ -200,7 +230,7 @@ pub fn run(cfg: &Config) -> Result<Value, String> {
     Ok(json!({
         "ok": true,
         "result_kind": result_kind,
-        "probe_url": probe_url,
+        "probe_url": crate::web::public_url(probe_url),
         "probe_status": first.status,
         // 探测结果会直接进入 LuCI；所有协议统一去掉 query，避免把
         // wlanuserip、token、session 等门户私有参数展示或写入日志。
@@ -220,6 +250,10 @@ pub fn run(cfg: &Config) -> Result<Value, String> {
             "ruijie": analysis.ruijie,
             "ruijie_quickauth": analysis.ruijie_quickauth,
             "ruijie_sso": analysis.ruijie_sso,
+            "ruijie_sam_sso": analysis.sam_sso.is_some(),
+            "sam_sso_kind": analysis.sam_sso.as_ref().map(|clue| clue.kind.path()),
+            "sam_sso_url": analysis.sam_sso.as_ref().map(|clue| clue.url.clone()),
+            "sam_sso_source": analysis.sam_sso.as_ref().map(|clue| clue.source.label()),
             "srun_params": {
                 "ac_id": analysis.srun_ac_id,
                 "enc": analysis.srun_enc,
@@ -252,6 +286,7 @@ struct Analysis {
     ruijie: bool,
     ruijie_quickauth: bool,
     ruijie_sso: bool,
+    sam_sso: Option<crate::sam_sso::Clue>,
     feiyoung: bool,
     wispr: bool,
     warnings: Vec<String>,
@@ -265,17 +300,39 @@ impl Analysis {
             || self.ruijie
             || self.ruijie_quickauth
             || self.ruijie_sso
+            || self.sam_sso.is_some()
             || self.feiyoung
             || self.wispr
     }
 }
 
+#[cfg(test)]
 fn analyze_source(source: &str, portal_url: &str) -> Analysis {
-    let lower = source.to_ascii_lowercase();
+    analyze_page(source, portal_url, None)
+}
+
+fn analyze_page(source: &str, portal_url: &str, location: Option<&str>) -> Analysis {
     let mut a = Analysis {
         base_url: base_url(portal_url),
         ..Analysis::default()
     };
+    if let Some(clue) = crate::sam_sso::inspect_page(portal_url, location, source) {
+        if clue.kind.is_identity() {
+            a.warnings.push(format!(
+                "识别到锐捷{}（{}）；一期只做识别和诊断，不下发账号密码，纯 HTTP 成功链尚缺公开样本",
+                clue.kind.label(),
+                clue.url
+            ));
+        } else {
+            a.warnings.push(format!(
+                "仅识别到锐捷门户入口候选（{}）；尚未确认统一身份流程，一期不提交凭据",
+                clue.url
+            ));
+        }
+        a.sam_sso = Some(clue);
+        return a;
+    }
+    let lower = source.to_ascii_lowercase();
     a.srun = lower.contains("srun");
     a.ruijie_quickauth = lower.contains("quickauth");
     a.ruijie_sso =
@@ -341,7 +398,7 @@ fn analyze_source(source: &str, portal_url: &str) -> Analysis {
     }
     if a.ruijie {
         a.warnings
-            .push("检测到锐捷经典 InterFace.do；SSO 尚未实现".into());
+            .push("检测到锐捷经典 InterFace.do；SAM/SSO 使用独立的 sam_sso 变种".into());
     }
     if a.ruijie_quickauth {
         a.warnings
@@ -349,7 +406,7 @@ fn analyze_source(source: &str, portal_url: &str) -> Analysis {
     }
     if a.ruijie_sso {
         a.warnings
-            .push("检测到锐捷 SSO/CAS；本版尚未实现该流程".into());
+            .push("检测到锐捷旧版 SSO/CAS；当前未支持该流程".into());
     }
     a
 }
@@ -395,11 +452,26 @@ fn protocols(a: &Analysis) -> Value {
             "reason": if a.ruijie_quickauth { "检测到 quickauth.do；明文 GET，需核对账号后缀和网络参数" } else { "未检测到，可手动选择并填写" }
         },
         {
+            "id": "ruijie_sam_sso",
+            "available": a.sam_sso.is_some(),
+            "state": match &a.sam_sso {
+                Some(clue) if clue.kind.is_identity() => "identity_unsupported",
+                Some(_) => "entry_candidate",
+                None => "manual_unverified",
+            },
+            "label": "锐捷 SAM / SSO（一期仅识别）",
+            "reason": match &a.sam_sso {
+                Some(clue) if clue.kind.is_identity() => format!("{} {}；登录流程尚未验证，不下发凭据", clue.kind.label(), clue.url),
+                Some(clue) => format!("{}；仅入口线索，需确认后续身份流程", clue.url),
+                None => "未检测到 SAM/SSO 入口，可手动选择并填写固定门户地址".into(),
+            }
+        },
+        {
             "id": "ruijie_sso",
             "available": a.ruijie_sso,
             "state": "not_implemented",
-            "label": "锐捷 SSO/CAS（尚未实现）",
-            "reason": if a.ruijie_sso { "检测到 login_sso/lyuapServer；需独立 SSO 流程" } else { "本版未实现 SSO/CAS" }
+            "label": "锐捷旧版 SSO/CAS（尚未实现）",
+            "reason": if a.ruijie_sso { "检测到 login_sso/lyuapServer；需独立 SSO 流程" } else { "本版未实现旧版 SSO/CAS" }
         },
         {
             "id": "ruijie_eportal",
@@ -416,7 +488,7 @@ fn templates(a: &Analysis) -> Value {
     let bistu = callback == "dr1004" && a.js_version.as_deref() == Some("4.2.1");
     json!([
         { "id": "generic", "available": true, "state": "manual", "label": "通用", "reason": "始终可选；需要用户确认抓包参数" },
-        { "id": "bistu", "available": bistu, "state": if bistu { "matched_reference" } else { "reference_only" }, "label": "北京信息科技大学（BISTU）", "reason": if bistu { "callback/jsVersion 与公开 BISTU 样本一致" } else { "公开参数模板，当前页面未匹配" } }
+        { "id": "bistu", "available": bistu, "state": if bistu { "matched_reference" } else { "reference_only" }, "label": "北京信息科技大学 · 无线校园网", "reason": if bistu { "callback/jsVersion 与公开 BISTU 样本一致" } else { "公开参数模板，当前页面未匹配" } }
     ])
 }
 
@@ -672,7 +744,7 @@ fn base_url(url: &str) -> Option<String> {
     })
 }
 
-fn find_url_in_body(body: &str) -> Option<String> {
+pub(crate) fn find_url_in_body(body: &str) -> Option<String> {
     // 页面中的绝对 URL 很多只是脚本、图片或样式表资源；只有出现在
     // location/redirect/url= 等导航语境中时，才把它当作门户跳转。
     let lower = body.to_ascii_lowercase();

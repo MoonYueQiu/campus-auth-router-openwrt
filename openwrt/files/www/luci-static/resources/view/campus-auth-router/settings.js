@@ -13,6 +13,12 @@ var readRuijieServices = rpc.declare({
 	object: 'campus-auth-router', method: 'ruijie_services', expect: {}
 });
 
+// Only the fixed entry and identity paths from the public samples. The client
+// still treats these as clues; the variant never submits credentials in 1.x.
+var SAM_URL = /^https?:\/\/[^\/?#]+\/(?:sam-sso\/login|cas-sso\/login|portal\/entry\/pc\/authenticate)(?:;[^\/?#]*)?\/?(?:[?#]|$)/i;
+var QUICK_URL = /^https?:\/\/[^\/?#]+\/(?:[^?#]*\/)?quickauth\.do(?:[?#]|$)/i;
+var CLASSIC_URL = new RegExp('^(?!' + SAM_URL.source + '|' + QUICK_URL.source + ')', 'i');
+
 function accountPreview(read) {
 	function get(name, fallback) {
 		var value = read ? read(name) : null;
@@ -27,7 +33,7 @@ function accountPreview(read) {
 	if (!student) student = '（未填写）';
 	if (protocol === 'ruijie_eportal') {
 		var variant = get('ruijie_variant', 'auto');
-		var quick = variant === 'quickauth' || (variant === 'auto' && /quickauth\.do/i.test(get('auth_url', '')));
+		var quick = variant === 'quickauth' || (variant === 'auto' && QUICK_URL.test(get('auth_url', '')));
 		return student + (quick ? get('ruijie_quickauth_suffix', '') : '');
 	}
 	if (protocol === 'feiyoung_wispr') return get('feiyoung_wispr_prefix', '!^Mdsc0') + student;
@@ -72,8 +78,11 @@ function revealLinkedField(node) {
 function ruijieFields(option, variant) {
 	option.retain = true;
 	option.depends({ protocol: 'ruijie_eportal', ruijie_variant: variant });
-	option.depends({ protocol: 'ruijie_eportal', ruijie_variant: 'auto',
-		auth_url: variant === 'quickauth' ? /quickauth\.do/i : /^(?!.*quickauth\.do)/i });
+	if (variant === 'classic')
+		option.depends({ protocol: 'ruijie_eportal', ruijie_variant: 'auto',
+			auth_url: CLASSIC_URL });
+	else if (variant === 'quickauth')
+		option.depends({ protocol: 'ruijie_eportal', ruijie_variant: 'auto', auth_url: QUICK_URL });
 }
 
 function servicePicker(map, section, service) {
@@ -84,6 +93,7 @@ function servicePicker(map, section, service) {
 		dynamic_hint: _('页面带有 getServices 标记，可能需要动态加载。可从登录 HAR 导入服务。'),
 		unsupported: _('登录页格式暂不支持，可手填或导入 HAR。'),
 		not_classic: _('已保存的配置使用其他认证方式。'),
+		sam_sso: _('已识别 SAM/SSO；Classic 服务读取不适用，一期不提交凭据。'),
 		portal_unavailable: _('无法读取 Classic 登录页，请检查上联和已保存的门户地址。'),
 		config_error: _('路由器无法读取已保存的配置。')
 	};
@@ -191,7 +201,8 @@ return view.extend({
 					else
 						panes.har = Object.create(harimport).render(fill, function() {
 							return value('protocol') === 'ruijie_eportal' && (value('ruijie_variant') === 'classic' ||
-								(value('ruijie_variant') === 'auto' && !/quickauth\.do/i.test(value('auth_url'))));
+								(value('ruijie_variant') === 'auto' && !QUICK_URL.test(value('auth_url')) &&
+									!SAM_URL.test(value('auth_url'))));
 						}, function() { return value('ruijie_password_mode'); });
 				}
 				panel.appendChild(panes[modes.value]);
@@ -223,17 +234,27 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('login', form.Value, 'auth_url', _('认证服务器地址'),
-			_('填写校园网跳转后的门户地址，包含所用端口。锐捷可填完整 index.jsp 或 quickauth.do 地址，飞Young可留空自动发现。'));
+			_('填写校园网跳转后的门户地址，包含所用端口。锐捷可填完整 index.jsp、quickauth.do 或 SAM/SSO 固定入口，身份域不要直接当作校园认证基址。飞Young可留空自动发现。'));
 		o.placeholder = _('https://wlan.bistu.edu.cn:802/eportal/portal/login');
 		o.rmempty = true;
 
+		function credentialValidator(message) {
+			return function(section, candidate) {
+				if (candidate) return true;
+				var variant = value('ruijie_variant');
+				return (value('protocol') === 'ruijie_eportal' && (variant === 'sam_sso' ||
+					(variant === 'auto' && SAM_URL.test(value('auth_url'))))) || message;
+			};
+		}
 		o = s.taboption('login', form.Value, 'student_id', _('校园账号 / 手机号 / 学号'));
-		o.rmempty = false;
+		o.rmempty = true;
+		o.validate = credentialValidator(_('账号不能为空'));
 
 		o = s.taboption('login', form.Value, 'password', _('密码'));
 		o.password = true;
-		o.rmempty = false;
-		o.description = _('密码在路由器上以明文存储（配置文件权限 0600，仅 root 可读）。');
+		o.rmempty = true;
+		o.validate = credentialValidator(_('密码不能为空'));
+		o.description = _('密码在路由器上以明文存储（配置文件权限 0600，仅 root 可读）。SAM/SSO 一期不提交密码，可留空。');
 
 		o = s.taboption('login', form.ListValue, 'operator', _('运营商'), _('按开户时的运营商选择。请核对下方最终账号。'));
 		o.depends('protocol', 'eportal_jsonp');
@@ -247,20 +268,32 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('login', form.ListValue, 'ruijie_variant', _('门户变种'),
-			_('自动模式根据认证地址识别 QuickAuth，其余地址使用 Classic。'));
+			_('自动模式根据认证地址识别 QuickAuth、SAM/SSO，其余地址使用 Classic。SAM/SSO 一期只识别入口和身份页线索，不下发账号密码。'));
 		o.value('auto', _('自动'));
 		o.value('classic', _('经典 InterFace.do'));
 		o.value('quickauth', _('QuickAuth quickauth.do'));
+		o.value('sam_sso', _('锐捷 SAM / SSO（一期仅识别）'));
+		o.value('cuit_cas', _('成都信息工程大学 SAM/CAS（实验性登录）'));
 		o.default = 'auto';
 		o.rmempty = false;
 		o.depends('protocol', 'ruijie_eportal');
 
+		o = s.taboption('login', form.DummyValue, '_sam_scope', _('SAM/SSO 验证范围'));
+		o.depends({ protocol: 'ruijie_eportal', ruijie_variant: 'sam_sso' });
+		o.depends({ protocol: 'ruijie_eportal', ruijie_variant: 'auto', auth_url: SAM_URL });
+		o.renderWidget = function() {
+			return E('div', { class: 'alert-message warning' }, [
+				'一期验证范围：只识别固定门户入口 /portal/entry/pc/authenticate、SAM/CAS 身份页线索和重定向/iframe；不下发账号、密码、Cookie 或令牌。纯 HTTP 登录流程尚未验证，Classic 与 QuickAuth 行为不变。'
+			]);
+		};
+
 		o = s.taboption('login', form.Value, 'ruijie_service', _('认证服务（校园网／运营商）'),
-			_('留空沿用门户默认服务。需要选择时可读取列表、手填或从 HAR 导入。'));
+			_('留空沿用门户默认服务。Classic 可读取静态列表。成都 CAS 多项时请填写当前线路的服务值或名称，例如 unicom 或 联通。'));
 		o.placeholder = _('沿用门户默认服务');
 		o.rmempty = true;
 		ruijieFields(o, 'classic');
 
+		o.depends({ protocol: 'ruijie_eportal', ruijie_variant: 'cuit_cas' });
 		var serviceField = o;
 
 		o = s.taboption('login', form.DummyValue, '_ruijie_services', _('门户服务列表'));
@@ -390,28 +423,44 @@ return view.extend({
 		o = s.taboption('protocol', form.Value, 'wlan_user_ssid', _('校园网 SSID'), _('仅填写校园上联 SSID；需要此参数的无线门户才填写。'));
 		o.depends('protocol', 'eportal_jsonp');
 
+		o = s.taboption('protocol', form.Flag, 'jsonp_auto_profile', _('按认证地址匹配内置参数'),
+			_('校园网账号使用通用默认参数时，精确匹配的门户可采用内置模板。若学校使用相同的内网地址，关闭后按表单参数认证。'));
+		o.default = '1';
+		o.rmempty = false;
+		o.retain = true;
+		o.depends({ protocol: 'eportal_jsonp', portal_preset: 'generic' });
+
+		[['jsonp_user_agent', 'User-Agent'], ['jsonp_accept_language', 'Accept-Language']].forEach(function(field) {
+			var header = s.taboption('protocol', form.Value, field[0], field[1], _('可选，按学校登录页面要求填写。'));
+			header.depends({ protocol: 'eportal_jsonp', portal_preset: /^(generic|manual|bistu_fields)$/ });
+			header.maxlength = 512;
+			header.validate = function(section, text) {
+				return !text || /^[ -~]{1,512}$/.test(text) || _('请填写不超过 512 个可打印 ASCII 字符。');
+			};
+		});
+
 		o = s.taboption('protocol', form.Value, 'jsonp_callback', _('JSONP callback'), _('通用模式填写登录页实际 callback，例如 dr1003、dr1004；模板模式自动填写。'));
 		o.default = 'dr1005';
-		o.depends({ protocol: 'eportal_jsonp', portal_preset: /^(generic|bistu_fields)$/ });
+		o.depends({ protocol: 'eportal_jsonp', portal_preset: /^(generic|manual|bistu_fields)$/ });
 
 		o = s.taboption('protocol', form.Value, 'jsonp_js_version', _('JSONP jsVersion'), _('按当前登录请求填写。'));
 		o.default = '4.1.3';
-		o.depends({ protocol: 'eportal_jsonp', portal_preset: /^(generic|bistu_fields)$/ });
+		o.depends({ protocol: 'eportal_jsonp', portal_preset: /^(generic|manual|bistu_fields)$/ });
 
 		o = s.taboption('protocol', form.Value, 'jsonp_version', _('JSONP v 参数'), _('fixed 模式使用此值；random/timestamp 模式由程序生成。'));
 		o.default = '3015';
-		o.depends({ protocol: 'eportal_jsonp', portal_preset: /^(generic|bistu_fields)$/ });
+		o.depends({ protocol: 'eportal_jsonp', portal_preset: /^(generic|manual|bistu_fields)$/ });
 
 		o = s.taboption('protocol', form.ListValue, 'jsonp_v_mode', _('JSONP v 生成方式'), _('fixed 使用填写的 v；random 生成 1-9999；timestamp 使用当前毫秒时间戳。BISTU 模板默认 random。'));
 		o.value('fixed', _('固定值'));
 		o.value('random', _('随机数'));
 		o.value('timestamp', _('毫秒时间戳'));
 		o.default = 'fixed';
-		o.depends({ protocol: 'eportal_jsonp', portal_preset: /^(generic|bistu_fields)$/ });
+		o.depends({ protocol: 'eportal_jsonp', portal_preset: /^(generic|manual|bistu_fields)$/ });
 
-		o = s.taboption('protocol', form.Value, 'jsonp_extra', _('JSONP 附加参数'), _('填写未编码的 key=value，使用 & 分隔。同名字段采用此处的值。允许 wlan_vlan_id、authex_enable、wlan_ac_ip、wlan_ac_name、terminal_type、lang；不可覆盖账号、密码、IP、MAC、callback。'));
+		o = s.taboption('protocol', form.Value, 'jsonp_extra', _('JSONP 附加参数'), _('填写未编码的 key=value，使用 & 分隔。同名字段采用此处的值。允许 wlan_vlan_id、authex_enable、business_type、wlan_ac_ip、wlan_ac_name、terminal_type、lang；不可覆盖账号、密码、IP、MAC、callback。'));
 		o.placeholder = 'wlan_vlan_id=0&authex_enable=undefined';
-		o.depends({ protocol: 'eportal_jsonp', portal_preset: /^(generic|bistu_fields)$/ });
+		o.depends({ protocol: 'eportal_jsonp', portal_preset: /^(generic|manual|bistu_fields)$/ });
 
 		o = s.taboption('protocol', form.Value, 'legacy_mkkey', _('老通道 0MKKey'), _('须从目标网络实际登录请求提取，不提供学校猜测值。'));
 		o.depends('protocol', 'eportal_legacy');

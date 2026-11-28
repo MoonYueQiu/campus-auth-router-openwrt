@@ -139,7 +139,16 @@ pub fn get(url: &str, timeout: Duration) -> Result<Response, Error> {
 
 /// 带 TLS/DNS 选项的 GET。
 pub fn get_with(url: &str, timeout: Duration, options: &HttpOptions) -> Result<Response, Error> {
-    request_impl(url, timeout, None, &[], None, options)
+    get_with_headers(url, timeout, &[], options)
+}
+
+pub(crate) fn get_with_headers(
+    url: &str,
+    timeout: Duration,
+    headers: &[(&str, &str)],
+    options: &HttpOptions,
+) -> Result<Response, Error> {
+    request_impl(url, timeout, None, headers, None, options)
 }
 
 /// 发送 URL 编码表单；头字段由适配器提供，不记录表单正文。
@@ -259,10 +268,13 @@ fn request_impl(
         req.push_str(&format!("{key}: {value}\r\n"));
     }
     if let Some(body) = body {
-        req.push_str(&format!(
-            "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n",
-            body.len()
-        ));
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+        {
+            req.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
+        }
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
     req.push_str("\r\n");
     if let Some(body) = body {
@@ -608,41 +620,52 @@ fn request_https(
         request = request.set(key, value);
     }
     let result = match body {
-        Some(body) => request
-            .set("Content-Type", "application/x-www-form-urlencoded")
-            .send_string(body),
+        Some(body) => {
+            if !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+            {
+                request = request.set("Content-Type", "application/x-www-form-urlencoded");
+            }
+            request.send_string(body)
+        }
         None => request.call(),
     };
-    match result {
-        Ok(resp) => {
-            let status = resp.status();
-            let headers = resp
-                .headers_names()
-                .into_iter()
-                .filter_map(|n| resp.header(&n).map(|v| (n.clone(), v.to_string())))
-                .collect();
-            let body = resp.into_string().unwrap_or_default();
-            Ok(Response {
-                status,
-                headers,
-                body,
-            })
+    let resp = match result {
+        Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
+        Err(ureq::Error::Transport(error)) => return Err(classify_tls_error(&error, host, port)),
+    };
+    let status = resp.status();
+    let mut headers = Vec::new();
+    for name in resp.headers_names() {
+        if !headers.iter().any(|(n, _)| n == &name) {
+            headers.extend(
+                resp.all(&name)
+                    .into_iter()
+                    .map(|v| (name.clone(), v.to_string())),
+            );
         }
-        Err(ureq::Error::Status(code, resp)) => {
-            let headers = resp
-                .headers_names()
-                .into_iter()
-                .filter_map(|n| resp.header(&n).map(|v| (n.clone(), v.to_string())))
-                .collect();
-            let body = resp.into_string().unwrap_or_default();
-            Ok(Response {
-                status: code,
-                headers,
-                body,
-            })
-        }
-        Err(ureq::Error::Transport(error)) => Err(classify_tls_error(&error, host, port)),
     }
+    let body = read_tls_body(resp.into_reader())?;
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
+}
+
+#[cfg(feature = "tls")]
+fn read_tls_body(reader: impl Read) -> Result<String, Error> {
+    let mut bytes = Vec::new();
+    reader
+        .take((MAX_BODY + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Io("HTTPS 响应读取失败".into()))?;
+    if bytes.len() > MAX_BODY {
+        return Err(Error::Io("HTTPS 响应超过大小上限".into()));
+    }
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
 }
 
 #[cfg(feature = "tls")]
@@ -683,6 +706,25 @@ fn request_https(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn https_body_read_is_bounded_and_propagates_failure() {
+        assert_eq!(
+            read_tls_body(std::io::repeat(b'a').take(MAX_BODY as u64))
+                .unwrap()
+                .len(),
+            MAX_BODY
+        );
+        assert!(read_tls_body(std::io::repeat(b'a')).is_err());
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read failed"))
+            }
+        }
+        assert!(read_tls_body(Broken).is_err());
+    }
 
     #[test]
     fn chunked_body_is_decoded_and_truncated_body_is_rejected() {

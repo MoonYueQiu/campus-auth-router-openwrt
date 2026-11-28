@@ -76,19 +76,45 @@ global.document = {createTextNode: text => ({text})};
     }
     for (const option of Object.values(options))
         if (option.deps.length) assert.equal(option.retain, true, option.option);
-    for (const [variant, url, quick] of [
-        ['auto', '', false], ['auto', 'http://example/QUICKAUTH.do', true],
-        ['classic', 'http://example/quickauth.do', false], ['quickauth', '', true]
+    for (const [variant, url, classic, quick] of [
+        ['auto', '', true, false], ['auto', 'http://example/QUICKAUTH.do', false, true],
+        ['auto', 'http://example/portal/entry/pc/authenticate', false, false],
+        ['auto', 'https://example/sam-sso/login', false, false],
+        ['auto', 'https://example/sam-sso/login;jsessionid=x', false, false],
+        ['auto', 'https://example/cas-sso/login', false, false],
+        ['auto', 'https://example/cas-sso/login?next=quickauth.do', false, false],
+        ['auto', 'https://example/cas-sso/login;sid=x/extra', true, false],
+        ['auto', 'https://example/portal?next=/sam-sso/login', true, false],
+        ['auto', 'https://example/sam-sso/login/extra', true, false],
+        ['auto', 'https://example/foo/sam-sso/login', true, false],
+        ['classic', 'http://example/quickauth.do', true, false],
+        ['quickauth', '', false, true], ['sam_sso', '', false, false], ['cuit_cas', '', false, false]
     ]) {
         const fields = {protocol:'ruijie_eportal', ruijie_variant:variant, auth_url:url};
-        for (const key of ['ruijie_service','ruijie_encoding','ruijie_password_mode','ruijie_quickauth_suffix']) {
+        for (const [key, expected] of [
+            ['ruijie_service', classic || variant === 'cuit_cas'], ['ruijie_encoding', classic],
+            ['ruijie_password_mode', classic], ['ruijie_quickauth_suffix', quick]
+        ]) {
             const field = options[key];
             const visible = field.deps.some(dep => Object.entries(dep).every(([k, v]) =>
                 v instanceof RegExp ? v.test(fields[k]) : fields[k] === v));
-            assert.equal(visible, key === 'ruijie_quickauth_suffix' ? quick : !quick);
+            assert.equal(visible, expected, key + ' ' + variant + ' ' + url);
             assert.equal(field.retain, true);
         }
+        const scope = options._sam_scope;
+        const scopeVisible = scope.deps.some(dep => Object.entries(dep).every(([k, v]) =>
+            v instanceof RegExp ? v.test(fields[k]) : fields[k] === v));
+        assert.equal(scopeVisible, !classic && !quick && variant !== 'cuit_cas');
     }
+    values.ruijie_variant = 'sam_sso';
+    values.protocol = 'ruijie_eportal';
+    values.auth_url = 'https://example/portal/entry/pc/authenticate';
+    assert.equal(options.password.validate('main', ''), true);
+    assert.equal(options.student_id.validate('main', ''), true);
+    values.ruijie_variant = 'classic';
+    values.auth_url = 'https://example/eportal/index.jsp?wlanuserip=1';
+    assert.equal(options.password.validate('main', ''), '密码不能为空');
+    assert.equal(options.password.validate('main', 'x'), true);
     values.ruijie_variant = 'classic';
     values.protocol = 'ruijie_eportal';
     ['protocol', 'auth_url', 'check_url', 'ruijie_variant'].forEach(k => {
@@ -102,7 +128,7 @@ global.document = {createTextNode: text => ({text})};
     values.ruijie_service = 'old';
     await button.attrs.click();
     assert.equal(values.ruijie_service, 'old');
-    for (const state of ['online', 'no_static_list', 'dynamic_hint', 'portal_unavailable']) {
+    for (const state of ['online', 'no_static_list', 'dynamic_hint', 'portal_unavailable', 'sam_sso']) {
         response = {state};
         await button.attrs.click();
         assert.equal(values.ruijie_service, 'old');
@@ -146,6 +172,10 @@ global.document = {createTextNode: text => ({text})};
     Object.assign(values, { ruijie_variant:'auto', auth_url:'https://example/quickauth.do', ruijie_quickauth_suffix:'@isp' });
     listeners.input();
     assert.equal(preview.textContent, 'student@isp');
+    Object.assign(values, { ruijie_variant:'sam_sso', auth_url:'https://example/portal/entry/pc/authenticate' });
+    listeners.input();
+    assert.equal(preview.textContent, 'student');
+    assert.match(JSON.stringify(options._sam_scope.renderWidget()), /不下发账号/);
     Object.assign(values, { protocol:'feiyoung_wispr', feiyoung_wispr_prefix:'prefix-' });
     listeners.input();
     assert.equal(preview.textContent, 'prefix-student');

@@ -123,12 +123,6 @@ pub fn sha1_hex(content: &str) -> String {
     hex(&digest.finalize())
 }
 
-fn jsonp_value(body: &str) -> Option<Value> {
-    let start = body.find('(')?;
-    let end = body.rfind(')')?;
-    (start < end).then(|| serde_json::from_str(&body[start + 1..end]).ok())?
-}
-
 fn username(cfg: &Config) -> String {
     cfg.account_value_for("srun")
 }
@@ -322,8 +316,8 @@ fn enc_from_page(cfg: &Config, page_url: &str, page_body: &str) -> Option<String
     let lower = script.to_ascii_lowercase();
     let pos = lower.find("var enc")?;
     let tail = &script[pos..];
-    let eq = tail.find('=')?;
-    let expr = &tail[eq + 1..tail.find([';', ',']).unwrap_or(tail.len())];
+    let declaration = tail.split([';', ',']).next()?;
+    let (_, expr) = declaration.split_once('=')?;
     let value: String = expr
         .split('+')
         .map(|part| part.trim().trim_matches(['\'', '"']))
@@ -415,7 +409,10 @@ fn auth_one(cfg: &Config, ip: &str) -> AuthOutcome {
     };
     let options = cfg.http_options();
     let challenge = match http::get_with(&challenge_url, Duration::from_secs(10), &options) {
-        Ok(resp) => jsonp_value(&resp.body)
+        Ok(resp) if !(200..300).contains(&resp.status) => {
+            Err(format!("SRun challenge 返回 HTTP {}", resp.status))
+        }
+        Ok(resp) => crate::auth::json_object(&resp.body)
             .and_then(|v| {
                 v.get("challenge")
                     .and_then(Value::as_str)
@@ -492,11 +489,21 @@ fn auth_one(cfg: &Config, ip: &str) -> AuthOutcome {
         }
     };
     match http::get_with(&login_url, Duration::from_secs(10), &options) {
-        Ok(resp) => match jsonp_value(&resp.body)
+        Ok(resp) if !(200..300).contains(&resp.status) => AuthOutcome::NetworkError {
+            msg: format!("SRun 登录返回 HTTP {}", resp.status),
+        },
+        Ok(resp) => match crate::auth::json_object(&resp.body)
             .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
         {
             Some(error) if error == "ok" => AuthOutcome::Success,
-            Some(error) if error.contains("online") => AuthOutcome::AlreadyOnline,
+            Some(error)
+                if matches!(
+                    error.as_str(),
+                    "ip_already_online_error" | "already_online" | "online"
+                ) =>
+            {
+                AuthOutcome::AlreadyOnline
+            }
             Some(error) => AuthOutcome::Failed {
                 msg: format!("SRun: {error}"),
             },
@@ -648,6 +655,13 @@ mod tests {
         assert!(probe.usable());
         assert_eq!(probe.ac_id.as_deref(), Some("7"));
         assert_eq!(probe.enc.as_deref(), Some("srun_bx1"));
+    }
+
+    #[test]
+    fn unassigned_enc_does_not_consume_the_next_js_statement() {
+        let base = serve_once("200 OK", &[], "var enc; other = 'example';");
+        let page = "<script src='/portal.js'></script>";
+        assert!(enc_from_page(&Config::default(), &base, page).is_none());
     }
 
     #[test]

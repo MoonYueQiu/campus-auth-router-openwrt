@@ -1,6 +1,6 @@
 # Campus Auth Router for OpenWrt
 
-在路由器上登录校园网 Web 门户，通过中文 LuCI 界面选择学校模板、导入登录 HAR 或手动配置。守护进程检测上联状态，掉线后按退避间隔重新认证。当前版本为 **0.1.1**。
+在路由器上登录校园网 Web 门户，通过中文 LuCI 界面选择学校模板、导入登录 HAR 或手动配置。守护进程检测上联状态，掉线后按退避间隔重新认证。当前源码版本为 **0.1.2**。
 
 本项目基于 Yusakisakura 的 OpenWrt 移植，沿用其 Rust 守护、UCI、procd 与 LuCI 基础，并扩展了协议适配、学校模板、HAR 导入和 MIPS 设备支持。直接上游将 NekoMirra 的 Windows 项目列为原始来源。[直接上游](https://github.com/Yusakisakura/campus-auth-guardian-openwrt) · [来源与许可](docs/来源与许可.md)
 
@@ -10,18 +10,22 @@
 
 | 协议 | 校园网验证 | 内置模板 |
 | --- | --- | --- |
-| Dr.COM 新版 ePortal JSONP | 已完成实际校园网登录测试 | 北京信息科技大学 |
+| Dr.COM 新版 ePortal JSONP | 已完成实际校园网登录测试，温州模板已通过模拟门户测试、待校园实测 | 北京信息科技大学无线校园网、温州科技职业学院有线校园网 |
 | SRun Web | 已完成实际校园网登录测试 | 洛阳职业技术学院无线校园网 |
 | Dr.COM 老通道 POST | 待校园实测 | — |
 | 锐捷 ePortal Classic / QuickAuth | 待校园实测 | — |
+| 锐捷 SAM/SSO | 支持入口与身份页识别，仅做诊断 | — |
+| 锐捷成都 CAS | 实验性登录，已通过模拟门户测试，待校园实测 | — |
 | 飞Young 湖北新门户 / 旧版 WISPr | 待校园实测 | — |
+
+手动认证与守护进程会在门户接受登录后检查上联是否放行。成都 CAS 需在锐捷门户变种中显式选择。
 
 表中的校园实测指已测试的接入环境。即使协议相同，不同学校、校区或运营商也可能使用不同的认证地址、账号格式和加密参数。
 
 ## 安装与首次配置
 
 1. 本版面向使用 opkg 的 OpenWrt / ImmortalWrt。在路由器上执行 `opkg print-architecture` 确认架构，从本仓库的 **Releases → Assets** 下载文件名以该架构结尾的 IPK。Redmi AC2100 对应 `mipsel_24kc`。
-2. 在电脑的下载目录执行以下命令，将管理地址替换为自己的路由器地址。
+2. 在电脑的下载目录执行以下命令，将文件名替换为实际下载的版本，并填写自己的路由器管理地址。
 
    ```sh
    scp -O campus-auth-router_0.1.1-1_mipsel_24kc.ipk root@192.168.1.1:/tmp/
@@ -51,6 +55,9 @@ python3 scripts/verify-ipk.py
 cargo test --workspace --locked -- --test-threads=1
 for script in scripts/tests/*.js; do node "$script" || exit 1; done
 python3 scripts/tests/test-service-control.py
+cargo build --locked
+python3 scripts/tests/test-drcom-dr1003.py
+python3 scripts/tests/test-cuit-cas.py
 ```
 
 ## 诊断与反馈

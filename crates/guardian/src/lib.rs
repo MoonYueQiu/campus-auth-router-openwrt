@@ -10,6 +10,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod cuit_cas;
 pub mod discover;
 pub mod egress;
 pub mod feiyoung;
@@ -20,6 +21,7 @@ pub mod ipdetect;
 pub mod logger;
 pub mod netcheck;
 pub mod ruijie;
+pub mod sam_sso;
 pub mod session;
 pub mod srun;
 pub mod web;
