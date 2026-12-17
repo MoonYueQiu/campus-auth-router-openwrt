@@ -220,6 +220,7 @@ fn cmd_check(args: &Args) -> u8 {
                 println!("AC 名称: {ac_name}");
                 println!("会话 IP: {user_ip}");
             }
+            NetStatus::NoIpv4 { reason } => println!("结果: {reason}"),
             NetStatus::DnsPending => println!("结果: DNS 暂不可用（认证刚生效时常见）"),
             NetStatus::Disconnected { reason } => println!("结果: 无法联网 —— {reason}"),
         }
@@ -227,7 +228,7 @@ fn cmd_check(args: &Args) -> u8 {
 
     match status {
         NetStatus::Connected => EXIT_OK,
-        NetStatus::DnsPending => EXIT_FAIL,
+        NetStatus::NoIpv4 { .. } | NetStatus::DnsPending => EXIT_FAIL,
         NetStatus::CaptivePortal { .. } => EXIT_FAIL,
         NetStatus::Disconnected { .. } => EXIT_USAGE,
     }
@@ -255,13 +256,24 @@ fn cmd_detect_ip(args: &Args) -> u8 {
     } else {
         cfg.portal_base().to_string()
     };
-    let kernel_ip = portal.as_ref().and_then(|(_, host, port, _)| {
-        let route_host = cfg.portal_resolve_ip.as_deref().unwrap_or(host);
-        ipdetect::source_ipv4_for(route_host, *port)
-    });
+    let uplink_error = guardian::egress::check_ipv4(&cfg).err();
+    let kernel_ip =
+        portal
+            .as_ref()
+            .filter(|_| uplink_error.is_none())
+            .and_then(|(_, host, port, _)| {
+                let route_host = cfg.portal_resolve_ip.as_deref().unwrap_or(host);
+                ipdetect::source_ipv4_for(route_host, *port)
+            });
     let adapters = ipdetect::list_adapters();
-    let fallback = ipdetect::detect_local_ip(cfg.wan_iface.as_deref());
-    let binding = if cfg.protocol == "feiyoung_hbct" {
+    let fallback = if uplink_error.is_none() {
+        ipdetect::detect_local_ip(cfg.wan_iface.as_deref())
+    } else {
+        None
+    };
+    let binding = if uplink_error.is_none()
+        && matches!(cfg.protocol.as_str(), "feiyoung_hbct" | "feiyoung_wispr")
+    {
         Some(
             guardian::egress::resolve(&cfg)
                 .map(|b| json!({"device":b.device,"source_ip":b.ip.to_string()}))
@@ -284,6 +296,7 @@ fn cmd_detect_ip(args: &Args) -> u8 {
                 "allow_http_fallback": cfg.allow_http_fallback,
                 "kernel_source_ip": kernel_ip,
                 "wan_iface": cfg.wan_iface,
+                "uplink_error": uplink_error,
                 "fallback_ip": fallback,
                 "binding": binding,
                 "adapters": adapters.iter().map(|a| json!({
@@ -299,6 +312,10 @@ fn cmd_detect_ip(args: &Args) -> u8 {
     }
 
     println!("配置文件:   {}", args.config.display());
+    if let Some(reason) = uplink_error {
+        println!("上联诊断: {reason}");
+        return EXIT_FAIL;
+    }
     println!("认证地址:   {}", public_auth_url);
     println!("门户根地址: {}", public_portal_base);
     println!("登录页:     {}", cfg.login_page_url());
@@ -466,6 +483,7 @@ fn net_json(s: &NetStatus) -> serde_json::Value {
         NetStatus::CaptivePortal { redirect } => {
             json!({"kind": "captive_portal", "redirect": redirect})
         }
+        NetStatus::NoIpv4 { reason } => json!({"kind":"no_ipv4","reason":reason}),
         NetStatus::DnsPending => json!({"kind": "dns_pending"}),
         NetStatus::Disconnected { reason } => json!({"kind": "disconnected", "reason": reason}),
     }
@@ -478,6 +496,10 @@ fn describe_net(v: &serde_json::Value) -> String {
             Some(r) if !r.is_empty() => format!("被劫持到认证门户（{r}）"),
             _ => "被劫持到认证门户".into(),
         },
+        Some("no_ipv4") => v["reason"]
+            .as_str()
+            .unwrap_or("上联未获取 IPv4 地址")
+            .into(),
         Some("dns_pending") => "DNS 暂不可用".into(),
         Some("disconnected") => format!("无法联网 —— {}", v["reason"].as_str().unwrap_or("?")),
         _ => "未知".into(),

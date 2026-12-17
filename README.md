@@ -1,6 +1,6 @@
 # Campus Auth Router for OpenWrt
 
-在路由器上登录校园网 Web 门户，通过中文 LuCI 界面选择学校模板、导入登录 HAR 或手动配置。守护进程检测上联状态，掉线后按退避间隔重新认证。当前源码版本为 **0.1.2**。
+在路由器上登录校园网 Web 门户，通过中文 LuCI 界面选择学校模板、导入登录 HAR 或手动配置。守护进程检测上联状态，掉线后按退避间隔重新认证。当前源码版本为 **0.1.3**。
 
 本项目基于 Yusakisakura 的 OpenWrt 移植，沿用其 Rust 守护、UCI、procd 与 LuCI 基础，并扩展了协议适配、学校模板、HAR 导入和 MIPS 设备支持。直接上游将 NekoMirra 的 Windows 项目列为原始来源。[直接上游](https://github.com/Yusakisakura/campus-auth-guardian-openwrt) · [来源与许可](docs/来源与许可.md)
 
@@ -28,8 +28,8 @@
 2. 在电脑的下载目录执行以下命令，将文件名替换为实际下载的版本，并填写自己的路由器管理地址。
 
    ```sh
-   scp -O campus-auth-router_0.1.1-1_mipsel_24kc.ipk root@192.168.1.1:/tmp/
-   ssh root@192.168.1.1 'opkg install /tmp/campus-auth-router_0.1.1-1_mipsel_24kc.ipk'
+   scp -O campus-auth-router_0.1.3-1_mipsel_24kc.ipk root@192.168.1.1:/tmp/
+   ssh root@192.168.1.1 'opkg install /tmp/campus-auth-router_0.1.3-1_mipsel_24kc.ipk'
    ```
 
 3. 打开 **LuCI → 服务 → 校园网认证 → 配置**。已有学校模板的用户，在「配置方式 → 协议模板 → 已导入的可用模板」选择学校，点「使用此模板」。也可以自动识别门户、在浏览器本地导入 HAR，或手动选择协议和认证地址。
@@ -58,6 +58,7 @@ python3 scripts/tests/test-service-control.py
 cargo build --locked
 python3 scripts/tests/test-drcom-dr1003.py
 python3 scripts/tests/test-cuit-cas.py
+python3 scripts/tests/test-uplink-ip.py
 ```
 
 ## 诊断与反馈
@@ -66,6 +67,7 @@ python3 scripts/tests/test-cuit-cas.py
 
 | 配置问题 | 可先检查的设置 |
 | --- | --- |
+| 上联未获取 IPv4 | 检查提示的接口、网线或无线中继连接、DHCP 租约和静态地址。多上联时可在「网络与守护」指定校园上联接口。守护进程每 5 秒复检，取得地址后恢复联网检测。 |
 | 门户使用 HTTPS 或自定义端口 | 填写学校提供的完整登录地址。学校使用内部 CA 时，可在协议参数中指定 CA 文件。 |
 | 锐捷 Classic 的密码或表单编码不确定 | 导入一次成功登录的 HAR，核对预览。抓包标明已加密时，仍需手动核对具体的 RSA 模式。 |
 | 飞Young 登录失败 | 确认选中的是湖北新门户还是旧版 WISPr。湖北新门户需选对校园上联接口；WISPr 使用每日密码时，还需核对路由器日期和时区。 |

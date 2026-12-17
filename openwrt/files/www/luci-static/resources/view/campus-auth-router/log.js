@@ -122,6 +122,11 @@ return view.extend({
 	},
 
 	showFailure: function(status) {
+		var net = status.network || status.net;
+		if (status.running && net && net.kind === 'no_ipv4') {
+			this.failure.textContent = '当前上联 · ' + (state.displayMessage(net.reason) || '未获取 IPv4 地址');
+			return;
+		}
 		var failure = status.last_failure;
 		if (!failure && status.last_auth && ['failed', 'network_error'].includes(status.last_auth.kind))
 			failure = { time: status.last_auth_ts, outcome: status.last_auth };
@@ -219,13 +224,17 @@ return view.extend({
 			ui.showModal('IP 探测结果', [
 				E('div', { 'style': 'margin-bottom:12px' }, [
 					E('p', {}, [
-						'原有协议内核路由源 IP：',
+						'上联接口：', r.wan_iface || 'auto'
+					]),
+					r.uplink_error ? E('p', { class: 'car-alert car-alert-warning' }, [ state.displayMessage(r.uplink_error) ]) :
+					E('p', {}, [
+						'通往门户的源 IP：',
 						E('strong', { 'style': 'font-size:15px' }, [ r.kernel_source_ip || '（探测失败）' ])
 					]),
-					E('p', {}, [
+					r.binding ? E('p', {}, [
 						'飞Young绑定出口：',
-						(r.binding && r.binding.error) || (r.binding ? ((r.binding.device || '') + ' / ' + (r.binding.source_ip || '')) : '当前未选择飞Young协议')
-					]),
+						r.binding.error || ((r.binding.device || '') + ' / ' + (r.binding.source_ip || ''))
+					]) : E('span'),
 					E('p', {}, [
 						'认证地址：', E('code', {}, [ r.auth_url || '—' ])
 					])
@@ -236,7 +245,7 @@ return view.extend({
 						E('th', { 'class': 'th' }, [ 'IPv4' ]),
 						E('th', { 'class': 'th' }, [ 'MAC' ]),
 						E('th', { 'class': 'th', 'style': 'text-align:center' }, [ '评分' ]),
-						E('th', { 'class': 'th', 'style': 'text-align:center' }, [ '可用于认证' ])
+						E('th', { 'class': 'th', 'style': 'text-align:center' }, [ 'IPv4 地址有效' ])
 					])
 				].concat(adapters)),
 				E('div', { 'class': 'right', 'style': 'margin-top:12px' }, [

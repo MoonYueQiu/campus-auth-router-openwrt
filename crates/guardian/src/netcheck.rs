@@ -17,6 +17,8 @@ pub enum NetStatus {
     CaptivePortal { redirect: String },
     /// DNS 暂不可用（认证刚成功后常见，DHCP/DNS 未生效）；非硬失败
     DnsPending,
+    /// 已确认上联尚无可用 IPv4，等待接口就绪。
+    NoIpv4 { reason: String },
     /// 无法联网
     Disconnected { reason: String },
 }

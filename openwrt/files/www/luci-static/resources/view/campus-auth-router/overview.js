@@ -22,6 +22,7 @@ var serviceCalls = {
 var NET_TEXT = {
 	connected:      [ '%s: 已连通'.format(_('上联')), 'success'  ],
 	captive_portal: [ '被劫持到认证门户',             'warning' ],
+	no_ipv4:        [ '上联未获取 IPv4',              'warning' ],
 	dns_pending:    [ 'DNS 暂不可用',                 'warning' ],
 	disconnected:   [ '无法联网',                     'danger'  ]
 };
@@ -264,7 +265,7 @@ return view.extend({
 			];
 			if (net.kind === 'captive_portal' && net.redirect)
 				netRows.push([ '重定向到', E('code', {}, [ net.redirect ]) ]);
-			if (net.kind === 'disconnected' && net.reason)
+			if ((net.kind === 'disconnected' || net.kind === 'no_ipv4') && net.reason)
 				netRows.push([ '断线原因', state.displayMessage(net.reason) ]);
 			dom.content(this.netNode, [ infoTable(netRows) ]);
 		}
@@ -302,7 +303,12 @@ return view.extend({
 
 		/* ── 配置问题 ── */
 		var problems = st.config_problems || [];
-		if (problems.length) {
+		if (running && netKind === 'no_ipv4') {
+			dom.content(this.problemNode, [ E('p', { class: 'car-alert car-alert-warning' }, [
+				state.displayMessage(netSummary.reason) || '上联未获取 IPv4 地址。', ' ',
+				E('a', { href: 'settings#cbi-campus-auth-router-main-wan_iface' }, [ '核对上联接口' ])
+			]) ]);
+		} else if (problems.length) {
 			dom.content(this.problemNode, [
 				sectionCard('配置待完善', [
 					E('div', { 'class': 'alert-message warning' }, [

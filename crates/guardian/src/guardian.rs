@@ -35,6 +35,7 @@ pub const STATUS_FILE: &str = "/var/run/campus-auth-router/status.json";
 /// 状态快照的公开结构版本。新增字段保持向后兼容，前端可据此选择解析策略。
 pub const STATUS_SCHEMA_VERSION: u64 = 2;
 
+const IP_RECHECK: Duration = Duration::from_secs(5);
 /// 单次连通性检测的超时。
 const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -101,16 +102,39 @@ impl Inner {
             .clone()
     }
 
-    fn refresh_wan_ip(&self, cfg: &Config) {
-        // 域名解析可能阻塞，只在联网检测或手动认证时刷新。
-        let wan_ip = crate::http::parse_url(&cfg.auth_url).and_then(|(_, host, port, _)| {
-            let route_host = cfg.portal_resolve_ip.as_deref().unwrap_or(&host);
-            crate::ipdetect::source_ipv4_for(route_host, port)
-        });
-        self.snapshot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wan_ip = wan_ip;
+    fn record_net(&self, cfg: &Config, status: NetStatus) {
+        // 缺地址时避免域名查询阻塞状态更新，也不能显示上一次租约的地址。
+        let missing_ip = matches!(status, NetStatus::NoIpv4 { .. });
+        let wan_ip = if missing_ip {
+            None
+        } else {
+            crate::http::parse_url(&cfg.auth_url).and_then(|(_, host, port, _)| {
+                let route_host = cfg.portal_resolve_ip.as_deref().unwrap_or(&host);
+                crate::ipdetect::source_ipv4_for(route_host, port)
+            })
+        };
+        let mut snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        if let NetStatus::NoIpv4 { reason } = &status {
+            if snapshot.net.as_ref() != Some(&status) {
+                log_warn!("{reason} 暂停认证，5 秒后重新检测上联。");
+            }
+        }
+        snapshot.wan_ip = wan_ip;
+        snapshot.net = Some(status);
+        snapshot.last_net_ts = Some(now_secs());
+    }
+
+    fn waiting_for_ip(&self) -> bool {
+        let snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(snapshot.net, Some(NetStatus::NoIpv4 { .. }))
+    }
+
+    fn next_interval(&self, cfg: &Config, failures: u32) -> Duration {
+        if self.waiting_for_ip() {
+            IP_RECHECK
+        } else {
+            backoff_delay(cfg, failures)
+        }
     }
 
     /// 组装 `status.json` 的内容。
@@ -176,11 +200,10 @@ impl Inner {
         if !service_running {
             health_issues.push("守护进程未运行".into());
         }
-        if network
-            .as_ref()
-            .is_some_and(|v| v["kind"] == "disconnected")
-        {
-            health_issues.push("上联网络不可用".into());
+        match &snap.net {
+            Some(NetStatus::NoIpv4 { reason }) => health_issues.push(reason.clone()),
+            Some(NetStatus::Disconnected { .. }) => health_issues.push("上联网络不可用".into()),
+            _ => (),
         }
 
         json!({
@@ -253,6 +276,7 @@ fn net_status_json(s: &NetStatus) -> Value {
         NetStatus::CaptivePortal { redirect } => {
             json!({"kind": "captive_portal", "redirect": crate::web::public_url(redirect)})
         }
+        NetStatus::NoIpv4 { reason } => json!({"kind":"no_ipv4", "reason":reason}),
         NetStatus::DnsPending => json!({"kind": "dns_pending"}),
         NetStatus::Disconnected { reason } => {
             json!({"kind": "disconnected", "reason": reason})
@@ -449,20 +473,23 @@ fn run_loop(inner: Arc<Inner>) {
             // rpcd reserves one slot per daemon. Capture its ID before network I/O.
             let request_id = std::fs::read_to_string(&slot).ok();
             log_info!("收到手动认证请求");
-            inner.refresh_wan_ip(&inner.cfg());
             let outcome = do_auth(&inner, None);
-            failures = if outcome.is_ok() {
+            let missing_ip = inner.waiting_for_ip();
+            failures = if outcome.is_ok() || missing_ip {
                 0
             } else {
                 failures.saturating_add(1)
             };
-            let interval = backoff_delay(&inner.cfg(), failures);
+            let interval = inner.next_interval(&inner.cfg(), failures);
             {
                 let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(id) = &request_id {
                     s.manual_result = Some((id.trim().to_owned(), outcome.clone()));
                 }
-                apply_auth_outcome(&mut s, outcome);
+                // 上联缺地址时仅返回此次请求的诊断，保留上一次门户认证记录。
+                if !missing_ip {
+                    apply_auth_outcome(&mut s, outcome);
+                }
                 s.consecutive_failures = failures;
                 s.next_check_secs = interval.as_secs();
             }
@@ -507,7 +534,7 @@ fn run_loop(inner: Arc<Inner>) {
                         s.last_net_ts = Some(now_secs());
                     }
                     failures = run_retry_burst(&inner, None, failures);
-                    next_check = Instant::now() + backoff_delay(&cfg, failures);
+                    next_check = Instant::now() + inner.next_interval(&cfg, failures);
                     {
                         let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                         s.consecutive_failures = failures;
@@ -521,37 +548,26 @@ fn run_loop(inner: Arc<Inner>) {
         // --- 周期检测 ---
         if Instant::now() >= next_check {
             let cfg = inner.cfg();
-            inner.refresh_wan_ip(&cfg);
+            let status = inner
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check(&cfg, CHECK_TIMEOUT);
+            inner.record_net(&cfg, status.clone());
 
             if !inner.running.load(Ordering::SeqCst) {
-                // 守护关闭：不发认证，但仍检测网络以驱动 UI 状态卡
-                let status = inner
-                    .session
+                inner.set_state(GuardianState::Stopped);
+                inner
+                    .snapshot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .check(&cfg, CHECK_TIMEOUT);
-                let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                s.net = Some(status);
-                s.last_net_ts = Some(now_secs());
-                s.next_check_secs = cfg.check_interval.as_secs();
-                drop(s);
-                inner.set_state(GuardianState::Stopped);
+                    .next_check_secs = cfg.check_interval.as_secs();
                 next_check = Instant::now() + cfg.check_interval;
                 inner.write_status(next_check);
                 sleep_interruptible(&inner, Duration::from_millis(500));
                 continue;
             }
 
-            let status = inner
-                .session
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .check(&cfg, CHECK_TIMEOUT);
-            {
-                let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-                s.net = Some(status.clone());
-                s.last_net_ts = Some(now_secs());
-            }
             if status != NetStatus::DnsPending {
                 dns_grace = true;
             }
@@ -560,6 +576,10 @@ fn run_loop(inner: Arc<Inner>) {
                 NetStatus::Connected => {
                     failures = 0;
                     backoff = cfg.check_interval;
+                }
+                NetStatus::NoIpv4 { .. } => {
+                    failures = 0;
+                    backoff = IP_RECHECK;
                 }
                 NetStatus::DnsPending if dns_grace => {
                     dns_grace = false;
@@ -572,7 +592,7 @@ fn run_loop(inner: Arc<Inner>) {
                 | NetStatus::DnsPending => {
                     log_warn!("校园出口未联网，尝试认证");
                     failures = run_retry_burst(&inner, Some(&status), failures);
-                    backoff = backoff_delay(&cfg, failures);
+                    backoff = inner.next_interval(&cfg, failures);
                 }
             }
 
@@ -673,6 +693,10 @@ fn run_retry_burst(
                 .unwrap_or_else(|e| e.into_inner())
                 .check(&cfg, CHECK_TIMEOUT)
         });
+        if let Some(pending @ NetStatus::NoIpv4 { .. }) = probe {
+            inner.record_net(&cfg, pending);
+            return 0;
+        }
         if probe == Some(NetStatus::Connected) {
             let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
             s.net = probe;
@@ -686,6 +710,9 @@ fn run_retry_burst(
             return 0;
         }
         let outcome = do_auth(inner, probe.as_ref().or(observed));
+        if inner.waiting_for_ip() {
+            return 0;
+        }
         if outcome.is_ok() {
             let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
             apply_auth_outcome(&mut s, outcome);
@@ -713,9 +740,13 @@ fn do_auth(inner: &Arc<Inner>, observed: Option<&NetStatus>) -> AuthOutcome {
         .unwrap_or_else(|e| e.into_inner())
         .checked_login(&inner.cfg(), observed, CHECK_TIMEOUT);
     if let Some(net) = net {
-        let mut s = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-        s.net = Some(net);
-        s.last_net_ts = Some(now_secs());
+        if observed == Some(&net) {
+            let mut snapshot = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            snapshot.net = Some(net);
+            snapshot.last_net_ts = Some(now_secs());
+        } else {
+            inner.record_net(&inner.cfg(), net);
+        }
     }
     inner.set_state(GuardianState::Monitoring);
     match &outcome {
@@ -775,6 +806,34 @@ mod tests {
             snapshot: Mutex::new(Snapshot::default()),
             session: Mutex::new(crate::session::Session::default()),
         }
+    }
+
+    #[test]
+    fn no_ipv4_clears_previous_address_and_bypasses_auth_backoff() {
+        let inner = test_inner(Config::default());
+        inner.snapshot.lock().unwrap().wan_ip = Some("192.0.2.10".into());
+        let reason = "上联接口 wwan 尚未获取可用 IPv4 地址".to_owned();
+        inner.record_net(
+            &inner.cfg(),
+            NetStatus::NoIpv4 {
+                reason: reason.clone(),
+            },
+        );
+        let status = inner.status_json();
+        assert_eq!(status["net"]["kind"], "no_ipv4");
+        assert_eq!(status["network"]["reason"], reason);
+        assert!(status["health"]["issues"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(reason)));
+        assert!(status["wan_ip"].is_null());
+        assert_eq!(inner.next_interval(&inner.cfg(), 9), IP_RECHECK);
+        inner.record_net(&inner.cfg(), NetStatus::Connected);
+        assert!(!inner.waiting_for_ip());
+        assert_eq!(
+            inner.next_interval(&inner.cfg(), 0),
+            inner.cfg().check_interval
+        );
     }
 
     #[test]

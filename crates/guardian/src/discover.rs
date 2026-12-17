@@ -15,6 +15,7 @@ const LOAD_CONFIG_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// 探测当前上联的 Portal，并返回 LuCI 可直接展示的 JSON。
 pub fn run(cfg: &Config) -> Result<Value, String> {
+    crate::egress::check_ipv4(cfg)?;
     if cfg.protocol == "feiyoung_hbct" {
         return crate::feiyoung::probe(cfg);
     }

@@ -25,6 +25,13 @@ impl Session {
             self.cfg = session_cfg.map(|cfg| Box::new(cfg.clone()));
         }
     }
+    fn missing_ipv4(&mut self, cfg: &Config) -> Option<NetStatus> {
+        let reason = crate::egress::check_ipv4(cfg).err()?;
+        self.feiyoung = None;
+        self.last_ac = None;
+        Some(NetStatus::NoIpv4 { reason })
+    }
+
     /// Manual, daemon and standalone CLI operations use the same release criteria.
     pub fn checked_login(
         &mut self,
@@ -42,9 +49,21 @@ impl Session {
             );
         }
         let needs_ac = matches!(cfg.protocol.as_str(), "eportal_jsonp" | "srun");
-        let before = observed
-            .cloned()
-            .or_else(|| needs_ac.then(|| self.check(cfg, timeout)));
+        let before = observed.cloned().or_else(|| {
+            if needs_ac {
+                Some(self.check(cfg, timeout))
+            } else {
+                self.missing_ipv4(cfg)
+            }
+        });
+        if let Some(NetStatus::NoIpv4 { reason }) = &before {
+            return (
+                AuthOutcome::NetworkError {
+                    msg: reason.clone(),
+                },
+                before,
+            );
+        }
         if let Some(NetStatus::CaptivePortal { redirect }) = &before {
             let ac = netcheck::extract_ac_params(redirect);
             // A new interception may belong to a different controller.
@@ -57,6 +76,16 @@ impl Session {
                 .map(|(i, n, u)| (i.as_str(), n.as_str(), u.as_str())),
         );
         if !outcome.is_ok() {
+            if matches!(outcome, AuthOutcome::NetworkError { .. }) {
+                if let Some(NetStatus::NoIpv4 { reason }) = self.missing_ipv4(cfg) {
+                    return (
+                        AuthOutcome::NetworkError {
+                            msg: reason.clone(),
+                        },
+                        Some(NetStatus::NoIpv4 { reason }),
+                    );
+                }
+            }
             return (outcome, before);
         }
         // These adapters already confirm network release as part of their own exchange.
@@ -66,7 +95,7 @@ impl Session {
             return (outcome, Some(NetStatus::Connected));
         }
         let mut net = self.check(cfg, timeout);
-        if net != NetStatus::Connected {
+        if !matches!(net, NetStatus::Connected | NetStatus::NoIpv4 { .. }) {
             // Allow firewall/DNS propagation without submitting credentials again.
             std::thread::sleep(Duration::from_secs(1));
             net = self.check(cfg, timeout);
@@ -75,7 +104,7 @@ impl Session {
             NetStatus::Connected => return (outcome, Some(net)),
             NetStatus::CaptivePortal { .. } => "出口仍被认证门户拦截",
             NetStatus::DnsPending => "出口 DNS 尚未就绪",
-            NetStatus::Disconnected { reason } => reason.as_str(),
+            NetStatus::NoIpv4 { reason } | NetStatus::Disconnected { reason } => reason.as_str(),
         };
         (
             AuthOutcome::NetworkError {
@@ -118,6 +147,9 @@ impl Session {
     }
     pub fn check(&mut self, cfg: &Config, timeout: Duration) -> NetStatus {
         self.prepare(cfg);
+        if let Some(status) = self.missing_ipv4(cfg) {
+            return status;
+        }
         if cfg.protocol != "feiyoung_hbct" {
             return netcheck::check_portal(
                 &cfg.check_url,

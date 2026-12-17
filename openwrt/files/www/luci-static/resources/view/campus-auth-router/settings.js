@@ -118,7 +118,7 @@ function servicePicker(map, section, service) {
 		return readRuijieServices().then(function(reply) {
 			if (!samePortal()) { result.textContent = _('门户配置已改变，请保存后重新读取。'); return; }
 			if (reply.state !== 'ok' || !Array.isArray(reply.services) || !reply.services.length) {
-				result.textContent = messages[reply.state] || _('读取失败，请重试。');
+				result.textContent = (reply.state === 'no_ipv4' && reply.detail) || messages[reply.state] || _('读取失败，请重试。');
 				return;
 			}
 			var items = reply.services;
@@ -516,7 +516,7 @@ return view.extend({
 		o.depends('protocol', 'feiyoung_hbct');
 
 		o = s.taboption('network', form.Value, 'wan_iface', _('上联接口名'),
-			_('飞Young请选校园上联逻辑接口（wan/wwan）或实际设备；请求绑定该设备及IPv4，指定出口不可用时不会回退其他网卡。auto只有一个wan/wwan候选时自动选择，多上联须明确指定。原有协议保留原出口行为。'));
+			_('填写校园上联逻辑接口名或实际设备名。auto 检查 wan 和 wwan。接口未获取 IPv4 时暂停认证，每 5 秒复检。飞Young 会绑定该设备及 IPv4，多上联时请明确指定。'));
 		o.placeholder = 'auto';
 
 		o = s.taboption('network', form.Value, 'fixed_ip', _('固定认证 IP'),

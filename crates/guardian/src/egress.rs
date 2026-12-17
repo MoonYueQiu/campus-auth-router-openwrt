@@ -1,11 +1,81 @@
-//! 飞Young出口选择：逻辑接口通过 ubus 解析，指定设备失败时绝不回退其他网卡。
+//! 根据 netifd 的逻辑接口状态诊断上联，并为飞Young选择绑定设备。
 use crate::{config::Config, http::Binding, ipdetect};
 use std::net::Ipv4Addr;
 use std::process::Command;
 
+/// 仅在能确认上联缺少 IPv4 时拦截。ubus 故障或未知拓扑仍由原联网检测判断。
+pub fn check_ipv4(cfg: &Config) -> Result<(), String> {
+    let name = cfg.wan_iface.as_deref().unwrap_or("auto");
+    if !valid_name(name) {
+        return Ok(());
+    }
+    let dump = ubus("network.interface", "dump");
+    let interfaces = dump.as_ref().and_then(|v| v["interface"].as_array());
+    let missing = if name.eq_ignore_ascii_case("auto") {
+        interfaces.and_then(|items| missing_auto_uplink(items))
+    } else if let Some(iface) =
+        interfaces.and_then(|items| items.iter().find(|v| v["interface"] == name))
+    {
+        (has_ipv4(iface) == Some(false)).then(|| name.to_owned())
+    } else if std::path::Path::new("/sys/class/net").join(name).is_dir() {
+        device_binding(name).is_err().then(|| name.to_owned())
+    } else if interfaces.is_some() {
+        return Err(format!(
+            "未找到上联接口 {name}，请在「网络与守护」核对上联接口名。"
+        ));
+    } else {
+        None
+    };
+    if let Some(label) = missing {
+        return Err(format!("上联接口 {label} 尚未获取可用 IPv4 地址，请检查网线或无线中继连接，以及 DHCP 或静态地址配置。"));
+    }
+    Ok(())
+}
+
+fn has_ipv4(iface: &serde_json::Value) -> Option<bool> {
+    if iface["up"] == false {
+        return Some(false);
+    }
+    if let Some(addresses) = iface["ipv4-address"].as_array() {
+        return Some(addresses.iter().any(|entry| {
+            entry["address"]
+                .as_str()
+                .is_some_and(ipdetect::is_usable_ipv4)
+        }));
+    }
+    let device = iface["l3_device"]
+        .as_str()
+        .or_else(|| iface["device"].as_str())?;
+    valid_name(device).then(|| device_binding(device).is_ok())
+}
+
+fn missing_auto_uplink(items: &[serde_json::Value]) -> Option<String> {
+    let mut missing = Vec::new();
+    for iface in items {
+        let Some(name) = iface["interface"].as_str() else {
+            continue;
+        };
+        if matches!(name, "wan" | "wwan") {
+            if has_ipv4(iface) != Some(false) {
+                return None;
+            }
+            missing.push(name);
+        } else if iface["route"].as_array().is_some_and(|routes| {
+            routes
+                .iter()
+                .any(|route| route["target"] == "0.0.0.0" && route["mask"] == 0)
+        }) && has_ipv4(iface) == Some(true)
+        {
+            // 自定义逻辑接口可能承担默认出口，不能因未使用的 wan 断开而阻止认证。
+            return None;
+        }
+    }
+    (!missing.is_empty()).then(|| missing.join(" / "))
+}
+
 pub fn resolve(cfg: &Config) -> Result<Binding, String> {
     let name = cfg.wan_iface.as_deref().unwrap_or("auto");
-    if name == "auto" {
+    if name.eq_ignore_ascii_case("auto") {
         let candidates: Vec<_> = ["wwan", "wan"]
             .into_iter()
             .filter_map(logical_device)
@@ -43,31 +113,29 @@ pub fn resolve(cfg: &Config) -> Result<Binding, String> {
 }
 
 fn valid_name(name: &str) -> bool {
-    !name.is_empty()
+    !matches!(name, "" | "." | "..")
         && name.len() < 64
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
 }
 
-fn logical_device(name: &str) -> Option<String> {
-    if !valid_name(name) {
-        return None;
-    }
+fn ubus(object: &str, method: &str) -> Option<serde_json::Value> {
     let output = Command::new("ubus")
-        .args([
-            "-t",
-            "2",
-            "call",
-            &format!("network.interface.{name}"),
-            "status",
-        ])
+        .args(["-t", "2", "call", object, method])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+fn logical_device(name: &str) -> Option<String> {
+    if !valid_name(name) {
+        return None;
+    }
+    let value = ubus(&format!("network.interface.{name}"), "status")?;
     if value["up"] != true {
         return None;
     }

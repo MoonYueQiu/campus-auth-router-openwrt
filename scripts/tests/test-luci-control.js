@@ -27,6 +27,7 @@ const stateSource = fs.readFileSync(path.join(__dirname,
     '../../openwrt/files/www/luci-static/resources/campus-auth-router/state.js'), 'utf8');
 const shared = new Function('baseclass', 'rpc', stateSource)({extend: x => x}, rpc);
 const oldError = 'DNS 解析失败: https://portal.example:802/login?user_account=student&user_password=example: Dns Failed';
+const noIp = {kind:'no_ipv4', reason:'上联接口 wwan 尚未获取可用 IPv4 地址，请检查 DHCP。'};
 const safeError = 'DNS 解析失败: https://portal.example:802/login Dns Failed';
 assert.equal(shared.authMessage({kind:'network_error', msg:oldError}), '网络错误 · ' + safeError);
 const view = new Function('view', 'poll', 'rpc', 'uci', 'ui', 'dom', 'E', '_', 'state', source)(
@@ -41,6 +42,13 @@ const view = new Function('view', 'poll', 'rpc', 'uci', 'ui', 'dom', 'E', '_', '
     view.update({running:true, last_auth:{kind:'network_error', msg:oldError}});
     assert.equal(view.problemNode.children[0].children[0], safeError);
     assert.ok(JSON.stringify(view.authNode).includes(safeError));
+    view.update({running:true, net:noIp, last_auth:{kind:'network_error', msg:oldError}});
+    assert.ok(JSON.stringify(view.summaryNode).includes('上联未获取 IPv4'));
+    assert.equal(view.problemNode.children[0].children[0], noIp.reason);
+    assert.ok(JSON.stringify(view.netNode).includes(noIp.reason));
+    view.update({running:true, net:{kind:'dns_pending'}});
+    assert.ok(JSON.stringify(view.summaryNode).includes('DNS 暂不可用'));
+    assert.deepEqual(view.problemNode.children, []);
     const pending = view.handleService('start');
     assert.equal(view.serviceButtons.start.disabled, true);
     assert.equal(view.serviceButtons.stop.disabled, true);
@@ -80,6 +88,8 @@ const view = new Function('view', 'poll', 'rpc', 'uci', 'ui', 'dom', 'E', '_', '
 const logSource = fs.readFileSync(path.join(__dirname, '../../openwrt/files/www/luci-static/resources/view/campus-auth-router/log.js'), 'utf8');
 const logView = new Function('view', 'rpc', 'state', 'dom', 'E', logSource)({ extend: obj => obj }, rpc, shared, dom, E);
 logView.failure = {};
+logView.showFailure({running:true, network:noIp, last_failure:{time:1, outcome:{msg:oldError}}});
+assert.ok(logView.failure.textContent.includes(noIp.reason));
 logView.showFailure({last_failure:{time:1, outcome:{msg:oldError}}});
 assert.ok(logView.failure.textContent.endsWith(safeError));
 Object.assign(logView, {rawLines:[oldError], level:'all', logNode:{}, metaNode:{}});

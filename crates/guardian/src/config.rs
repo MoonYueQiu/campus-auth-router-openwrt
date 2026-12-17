@@ -144,7 +144,7 @@ pub struct Config {
     pub feiyoung_wispr_extra: String,
     pub check_url: String,
     pub check_interval: Duration,
-    /// WAN 接口名。仅用于 [`crate::ipdetect::detect_local_ip`] 兜底；主路径是 UDP 探测。
+    /// 上联逻辑接口或设备名，用于地址诊断、飞Young出口绑定和本机 IP 兜底。
     pub wan_iface: Option<String>,
     /// 固定 IP；空 = 自动探测
     pub fixed_ip: Option<String>,

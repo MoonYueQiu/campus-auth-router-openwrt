@@ -416,6 +416,9 @@ pub fn read_services(cfg: &Config) -> Value {
             "detail":"当前配置为锐捷 SAM/SSO；Classic 服务读取不适用，一期不提交凭据"
         });
     }
+    if let Err(reason) = crate::egress::check_ipv4(cfg) {
+        return json!({"state":"no_ipv4", "detail":reason});
+    }
     let mut session = Session::new(cfg.http_options());
     let url = if is_index_url(&cfg.auth_url) {
         cfg.auth_url.clone()
